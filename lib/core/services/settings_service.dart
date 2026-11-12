@@ -82,6 +82,51 @@ class SettingsService {
   static Future<void> setSlimProgress(bool v) =>
       _setBool(AppConstants.keySlimProgress, v);
 
+  // ==================== 字幕翻译 ====================
+  /// 字幕翻译总开关（打开后 mpv 隐藏原生字幕，由播放页浮层显示译文）
+  static bool get subtitleTranslate {
+    try {
+      return _boolOf(
+          AppConstants.keySubtitleTranslate, AppConstants.defaultSubtitleTranslate);
+    } catch (_) {
+      return AppConstants.defaultSubtitleTranslate;
+    }
+  }
+
+  static Future<void> setSubtitleTranslate(bool v) =>
+      _setBool(AppConstants.keySubtitleTranslate, v);
+
+  /// 字幕目标语言（白名单外的值回落默认语言，防止脏数据）
+  static String get subtitleTargetLang {
+    try {
+      final raw = StorageService.getString(AppConstants.keySubtitleTargetLang);
+      if (AppConstants.subtitleLangLabels.containsKey(raw)) return raw;
+    } catch (_) {
+      // 存储未初始化（纯逻辑测试）时按默认值处理
+    }
+    return AppConstants.defaultSubtitleTargetLang;
+  }
+
+  static Future<void> setSubtitleTargetLang(String lang) {
+    if (!AppConstants.subtitleLangLabels.containsKey(lang)) {
+      return Future.value();
+    }
+    return StorageService.setString(AppConstants.keySubtitleTargetLang, lang);
+  }
+
+  /// 译文上方是否同时显示原字幕
+  static bool get subtitleShowOriginal {
+    try {
+      return _boolOf(AppConstants.keySubtitleShowOriginal,
+          AppConstants.defaultSubtitleShowOriginal);
+    } catch (_) {
+      return AppConstants.defaultSubtitleShowOriginal;
+    }
+  }
+
+  static Future<void> setSubtitleShowOriginal(bool v) =>
+      _setBool(AppConstants.keySubtitleShowOriginal, v);
+
   // ==================== 清晰度（docs/简剧 - 清晰度增强方案.md） ====================
   /// 路径 A：清晰度优先选线路（后台探测各线路码率，播放时按码率排序）
   static bool get lineQualityFirst => _boolOf(

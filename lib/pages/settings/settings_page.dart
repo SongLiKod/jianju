@@ -15,6 +15,7 @@ import '../../core/state/theme_provider.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/theme/responsive.dart';
 import '../../widgets/clickable.dart';
+import '../../widgets/subtitle_lang_picker.dart';
 import '../../widgets/update_flow.dart';
 import '../discovery/site_discovery_page.dart';
 
@@ -363,6 +364,62 @@ class _SettingsPageState extends State<SettingsPage> {
                     style: TextStyle(fontSize: 12, color: outline)),
                 value: settings.slimProgress,
                 onChanged: (v) => context.read<SettingsProvider>().setSlimProgress(v),
+              ),
+              const Divider(indent: 16),
+              // 字幕翻译：读取内嵌字幕轨，自动识别语言并译成目标语言
+              SwitchListTile(
+                contentPadding:
+                    const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
+                secondary:
+                    Icon(Icons.subtitles_rounded, color: outline, size: 22),
+                title: const Text('字幕翻译',
+                    style: TextStyle(fontSize: 15)),
+                subtitle: Text(
+                  '自动识别视频内嵌字幕的语言并翻译成所选语言'
+                  '（需片源带字幕轨；YouTube 正版源暂不支持）',
+                  style: TextStyle(fontSize: 12, color: outline),
+                ),
+                value: settings.subtitleTranslate,
+                onChanged: (v) =>
+                    context.read<SettingsProvider>().setSubtitleTranslate(v),
+              ),
+              ListTile(
+                contentPadding:
+                    const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
+                leading:
+                    Icon(Icons.translate_rounded, color: outline, size: 22),
+                title: const Text('字幕目标语言',
+                    style: TextStyle(fontSize: 15)),
+                subtitle: Text('源语言自动识别，全部译成这里选的语言',
+                    style: TextStyle(fontSize: 12, color: outline)),
+                trailing: _chip(
+                    AppConstants.subtitleLangLabel(settings.subtitleTargetLang),
+                    seed,
+                    settings.subtitleTranslate),
+                enabled: settings.subtitleTranslate,
+                onTap: () async {
+                  final provider = context.read<SettingsProvider>();
+                  final picked = await pickSubtitleTargetLang(
+                      context, settings.subtitleTargetLang);
+                  if (picked != null) provider.setSubtitleTargetLang(picked);
+                },
+              ),
+              const Divider(indent: 16),
+              SwitchListTile(
+                contentPadding:
+                    const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
+                secondary: Icon(Icons.visibility_outlined,
+                    color: outline, size: 22),
+                title: const Text('字幕显示原文',
+                    style: TextStyle(fontSize: 15)),
+                subtitle: Text('译文上方同时显示原字幕；关闭则只看译文',
+                    style: TextStyle(fontSize: 12, color: outline)),
+                value: settings.subtitleShowOriginal,
+                onChanged: settings.subtitleTranslate
+                    ? (v) => context
+                        .read<SettingsProvider>()
+                        .setSubtitleShowOriginal(v)
+                    : null,
               ),
             ],
           ),

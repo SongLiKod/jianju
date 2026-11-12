@@ -84,26 +84,36 @@ class YouTubeEmbedPlayerState extends State<YouTubeEmbedPlayer> {
   }
 
   void _initWebView() {
-    final c = WebViewController()
-      ..setJavaScriptMode(JavaScriptMode.unrestricted)
-      ..setBackgroundColor(const Color(0xFF000000))
-      ..addJavaScriptChannel(
-        'PlayerBridge',
-        onMessageReceived: _onJsMessage,
-      )
-      ..setNavigationDelegate(NavigationDelegate(
-        onWebResourceError: (e) {
-          // 只处理主文档失败（脚本/封面等子资源失败不影响起播）
-          if (e.isForMainFrame != true) return;
-          _reportError('无法加载 YouTube 播放器：${e.description}\n'
-              '当前网络可能无法访问 YouTube');
-        },
-      ))
-      ..loadHtmlString(
-        _pageHtml(widget.videoId),
-        baseUrl: 'https://www.youtube.com',
-      );
-    _controller = c;
+    try {
+      final c = WebViewController()
+        ..setJavaScriptMode(JavaScriptMode.unrestricted)
+        ..setBackgroundColor(const Color(0xFF000000))
+        ..addJavaScriptChannel(
+          'PlayerBridge',
+          onMessageReceived: _onJsMessage,
+        )
+        ..setNavigationDelegate(NavigationDelegate(
+          onWebResourceError: (e) {
+            // 只处理主文档失败（子资源失败由页面内 JS 看门狗上报，见 _pageHtml）
+            if (e.isForMainFrame != true) return;
+            _reportError('无法加载 YouTube 播放器：${e.description}\n'
+                '当前网络可能无法访问 YouTube');
+          },
+        ))
+        ..loadHtmlString(
+          _pageHtml(widget.videoId),
+          baseUrl: 'https://www.youtube.com',
+        );
+      _controller = c;
+    } catch (e) {
+      // 设备缺少 WebView 实现/未安装 Android System WebView 时会抛异常。
+      // 子组件 initState 期间不能直接触发父组件 setState，延帧上报。
+      Future.microtask(() {
+        if (!mounted) return;
+        _reportError('无法初始化 WebView：$e\n'
+            '请确认设备已安装 Android System WebView 或 Chrome');
+      });
+    }
   }
 
   // ==================== JS → Flutter ====================
@@ -134,8 +144,14 @@ class YouTubeEmbedPlayerState extends State<YouTubeEmbedPlayer> {
     }
     if (evt == 'error') {
       final code = m['code'];
-      _reportError('YouTube 播放错误（错误码 $code）。\n'
-          '若持续出现，可能是当前网络对 YouTube 不可用或该视频已下架。');
+      if (code == 'api_timeout' || code == 'api_load_failed') {
+        // 播放器组件（iframe_api）本身没加载起来：明确指向网络
+        _reportError('无法连接 YouTube：播放器组件加载失败\n'
+            '当前网络无法访问 YouTube，请切换到可访问 YouTube 的网络后重试');
+      } else {
+        _reportError('YouTube 播放错误（错误码 $code）。\n'
+            '若持续出现，可能是当前网络对 YouTube 不可用或该视频已下架。');
+      }
       return;
     }
     if (evt == 'state') {
@@ -381,7 +397,13 @@ function jjCmd(c) {
 setInterval(tick, 1000);
 var tag = document.createElement('script');
 tag.src = 'https://www.youtube.com/iframe_api';
+// 组件脚本加载失败（网络不可达）→ 立即上报，不等 Flutter 侧通用超时
+tag.onerror = function () { bridge({ evt: 'error', code: 'api_load_failed' }); };
 document.body.appendChild(tag);
+// 12s 仍未就绪（脚本被拦截/静默失败）→ 上报超时，让错误提示指明网络原因
+setTimeout(function () {
+  if (!ready) bridge({ evt: 'error', code: 'api_timeout' });
+}, 12000);
 </script>
 </body>
 </html>

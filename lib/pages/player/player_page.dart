@@ -19,9 +19,11 @@ import '../../core/services/pip_service.dart';
 import '../../core/services/play_headers.dart';
 import '../../core/services/play_lines.dart';
 import '../../core/services/prebuffer_service.dart';
+import '../../core/services/subtitle_translation_service.dart';
 import '../../core/services/youtube_source.dart';
 import '../../core/state/settings_provider.dart';
 import '../../core/theme/responsive.dart';
+import '../../widgets/subtitle_lang_picker.dart';
 import 'youtube_embed_player.dart';
 
 /// 播放模块（核心）
@@ -98,6 +100,37 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
 
   /// 已回退过一次（改写清单 → 原始网络流），防反复套娃
   bool _rewrittenRetried = false;
+
+  // ==================== 字幕翻译（media_kit/mpv 分支） ====================
+
+  /// 当前原始字幕文本（mpv `sub-text` 经 media_kit stream.subtitle 上报）
+  String _subOriginal = '';
+
+  /// 当前译文（'' = 翻译中 / 未开启 / 尚无结果）
+  String _subTranslated = '';
+
+  /// 上次已处理的字幕文本：新值相同直接去重（换集时清空）
+  String _subLastRaw = '';
+
+  /// 翻译请求序号：换句/换集/改设置后过期的翻译结果直接丢弃
+  int _subSeq = 0;
+
+  /// 本句翻译失败（网络不通/接口限流）：回退显示原文
+  bool _subFailed = false;
+
+  /// 本句无需翻译（源语言已是目标语言/接口返回原文）：只显示原文，
+  /// 避免「原文+一模一样的译文」双行重复
+  bool _subSkipped = false;
+
+  /// 「片源没有内嵌字幕轨」提示（开启翻译但无轨时展示，4s 自动消失）
+  String _subHint = '';
+  Timer? _subHintTimer;
+
+  /// 上次生效的目标语言：设置页改动后（播放器已打开时）触发重译
+  String? _lastSubTargetLang;
+
+  /// 上次生效的字幕翻译开关：与目标语言一起参与设置联动判定
+  bool? _lastSubTranslate;
 
   // ==================== 预载下一集 ====================
   bool _preloadStarted = false;
@@ -216,6 +249,36 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     }
   }
 
+  /// 设置变化（字幕开关 / 目标语言）时对当前字幕立即生效；
+  /// 依赖由 build 内 `context.watch<SettingsProvider>()` 建立
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!mounted) return;
+    final s = context.read<SettingsProvider>();
+    final lang = s.subtitleTargetLang;
+    final on = s.subtitleTranslate;
+    final changed = _lastSubTranslate != null &&
+        (_lastSubTranslate != on || _lastSubTargetLang != lang);
+    if (changed) {
+      debugPrint('[SUB] 字幕设置变化 on:$_lastSubTranslate->$on '
+          'lang:$_lastSubTargetLang->$lang');
+      _applySubtitleVisibility(); // 隐藏/恢复 mpv 原生字幕
+      if (on) {
+        _retranslateCurrentSubtitle(); // 开启或换语言：当前字幕重跑
+      } else {
+        _subSeq++;
+        setState(() {
+          _subTranslated = '';
+          _subFailed = false;
+          _subSkipped = false;
+        });
+      }
+    }
+    _lastSubTargetLang = lang;
+    _lastSubTranslate = on;
+  }
+
   void _bindStreams() {
     _subs
       ..add(_player.stream.playing.listen((v) {
@@ -281,6 +344,11 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       if (!completed || !mounted) return;
       _onEpisodeEnd();
     });
+    // 字幕文本流：翻译的唯一数据来源（mpv sub-text，含原文字幕）
+    _subs.add(_player.stream.subtitle
+        .listen((lines) => _onSubtitleText(lines.join('\n'))));
+    // 字幕轨列表：无轨提示 + 开启翻译时兜底选中一条字幕轨
+    _subs.add(_player.stream.tracks.listen(_onTracks));
   }
 
   void mountedSafe(VoidCallback fn) {
@@ -660,6 +728,259 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     // 所以路径 B 已整体移除，详见 docs/简剧 - 清晰度增强方案.md。
   }
 
+  // ==================== 字幕翻译 ====================
+
+  /// 字幕文本变化（`player.stream.subtitle`）：记录原文并触发异步翻译。
+  ///
+  /// 关闭翻译时只记录原文（供随时开启后立即重译），浮层不显示任何内容。
+  /// `force` 用于设置变更后对同一句重跑（绕过去重）。
+  void _onSubtitleText(String raw, {bool force = false}) {
+    if (!mounted || _isEmbed) return;
+    final text = raw.trim();
+    if (!force && text == _subLastRaw) return;
+    _subLastRaw = text;
+    if (text.isEmpty) {
+      _subSeq++;
+      setState(() {
+        _subOriginal = '';
+        _subTranslated = '';
+        _subFailed = false;
+        _subSkipped = false;
+      });
+      return;
+    }
+    final settings = context.read<SettingsProvider>();
+    _subSeq++;
+    final seq = _subSeq;
+    setState(() {
+      _subOriginal = text;
+      _subTranslated = '';
+      _subFailed = false;
+      _subSkipped = false;
+      if (_subHint.isNotEmpty) _subHint = ''; // 有字幕到达即撤销无轨提示
+    });
+    if (!settings.subtitleTranslate) return;
+    _subHintTimer?.cancel();
+    // 自动识别源语言 → 译成设置页所选目标语言（服务内部带缓存/节流）
+    SubtitleTranslationService.instance
+        .translate(text, settings.subtitleTargetLang)
+        .then((res) {
+      if (!mounted || seq != _subSeq) return; // 换句/换集：过期结果丢弃
+      setState(() {
+        _subSkipped = res.skipped;
+        _subFailed = res.failed;
+        _subTranslated =
+            (res.skipped || res.failed) ? '' : res.translated;
+      });
+    });
+  }
+
+  /// 设置变更（开关/目标语言/显示原文）后对当前字幕立即重跑
+  void _retranslateCurrentSubtitle() {
+    if (_subLastRaw.isEmpty) return;
+    _onSubtitleText(_subLastRaw, force: true);
+  }
+
+  /// 字幕轨列表变化：无轨给一次提示；有轨未选中时兜底选中（sid=auto）
+  void _onTracks(Tracks tracks) {
+    if (!mounted || _isEmbed) return;
+    if (!context.read<SettingsProvider>().subtitleTranslate) return;
+    if (tracks.subtitle.isEmpty) {
+      _showSubHint('当前视频没有内嵌字幕轨');
+      return;
+    }
+    _hideSubHint();
+    final cur = _player.state.track.subtitle;
+    if (cur.id == 'no' || cur.id.isEmpty) _autoSelectSubtitleTrack();
+  }
+
+  Future<void> _autoSelectSubtitleTrack() async {
+    try {
+      await _player.setSubtitleTrack(SubtitleTrack.auto());
+      debugPrint('[SUB] 已自动选中字幕轨');
+    } catch (e) {
+      debugPrint('[SUB] 选中字幕轨失败: $e');
+    }
+  }
+
+  /// 翻译开关与 mpv 的衔接：开启时隐藏 mpv 原生字幕（原文+译文统一由
+  /// 播放页浮层渲染，避免双层字幕错位），关闭时恢复原生渲染
+  Future<void> _applySubtitleVisibility() async {
+    if (!mounted || _isEmbed) return;
+    final p = _player.platform;
+    if (p is! NativePlayer) return;
+    final on = context.read<SettingsProvider>().subtitleTranslate;
+    try {
+      await p.setProperty('sub-visibility', on ? 'no' : 'yes');
+    } catch (e) {
+      debugPrint('[SUB] mpv sub-visibility 设置失败: $e');
+    }
+    if (on) _onTracks(_player.state.tracks);
+  }
+
+  /// 「片源没有内嵌字幕轨」提示：4s 自动消失
+  void _showSubHint(String text) {
+    if (!mounted) return;
+    if (_subHint == text && _subHintTimer?.isActive == true) return;
+    _subHintTimer?.cancel();
+    _subHintTimer = Timer(const Duration(seconds: 4), () {
+      if (!mounted) return;
+      setState(() => _subHint = '');
+    });
+    setState(() => _subHint = text);
+  }
+
+  void _hideSubHint() {
+    _subHintTimer?.cancel();
+    _subHintTimer = null;
+    if (_subHint.isNotEmpty && mounted) setState(() => _subHint = '');
+  }
+
+  /// 设置字幕模式（关闭 / 译文+原文 / 仅译文），并让当前字幕立即生效
+  Future<void> _setSubtitleMode(
+      {required bool translate, required bool showOriginal}) async {
+    final provider = context.read<SettingsProvider>();
+    if (provider.subtitleTranslate != translate) {
+      await provider.setSubtitleTranslate(translate);
+    }
+    if (provider.subtitleShowOriginal != showOriginal) {
+      await provider.setSubtitleShowOriginal(showOriginal);
+    }
+    await _applySubtitleVisibility();
+    if (!mounted) return;
+    if (translate) {
+      _retranslateCurrentSubtitle();
+    } else {
+      _subSeq++;
+      setState(() {
+        _subTranslated = '';
+        _subFailed = false;
+        _subSkipped = false;
+      });
+    }
+  }
+
+  /// 播放页字幕弹层：模式三选一 + 目标语言快捷切换（与设置页同一数据源）
+  Future<void> _showSubtitleSheet() async {
+    _showControls();
+    final provider = context.read<SettingsProvider>();
+    await showModalBottomSheet<void>(
+      context: context,
+      constraints: sheetConstraints(context),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (sheetContext) {
+        final seed = Theme.of(sheetContext).colorScheme.primary;
+        final outline = Theme.of(sheetContext).colorScheme.outline;
+        return StatefulBuilder(
+          builder: (sheetContext, setSheet) {
+            final settings = context.read<SettingsProvider>();
+            final on = settings.subtitleTranslate;
+            final showOrig = settings.subtitleShowOriginal;
+            Widget modeTile(IconData icon, String title, String desc,
+                bool selected, VoidCallback onTap) {
+              return ListTile(
+                dense: true,
+                visualDensity: VisualDensity.compact,
+                leading: selected
+                    ? Icon(Icons.check_rounded, color: seed, size: 20)
+                    : Icon(icon, color: outline, size: 20),
+                title: Text(title,
+                    style: const TextStyle(fontSize: 14.5)),
+                subtitle: Text(desc,
+                    style: TextStyle(fontSize: 11.5, color: outline)),
+                selected: selected,
+                selectedColor: seed,
+                onTap: onTap,
+              );
+            }
+
+            return SafeArea(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Row(
+                      children: [
+                        Text('字幕翻译',
+                            style: TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w700,
+                                color: seed)),
+                        const Spacer(),
+                        Text('自动识别源语言',
+                            style: TextStyle(fontSize: 12, color: outline)),
+                      ],
+                    ),
+                  ),
+                  modeTile(
+                      Icons.subtitles_off_rounded,
+                      '关闭',
+                      '按片源原样显示（mpv 原生字幕）',
+                      !on,
+                      () {
+                        Navigator.pop(sheetContext);
+                        _setSubtitleMode(
+                            translate: false, showOriginal: showOrig);
+                      }),
+                  modeTile(
+                      Icons.subtitles_rounded,
+                      '译文 + 原文',
+                      '译文在上、原文在下',
+                      on && showOrig,
+                      () {
+                        Navigator.pop(sheetContext);
+                        _setSubtitleMode(
+                            translate: true, showOriginal: true);
+                      }),
+                  modeTile(
+                      Icons.translate_rounded,
+                      '仅显示译文',
+                      '只看翻译结果，不显示原文',
+                      on && !showOrig,
+                      () {
+                        Navigator.pop(sheetContext);
+                        _setSubtitleMode(
+                            translate: true, showOriginal: false);
+                      }),
+                  const Divider(indent: 16),
+                  ListTile(
+                    dense: true,
+                    visualDensity: VisualDensity.compact,
+                    leading:
+                        Icon(Icons.language_rounded, color: outline, size: 20),
+                    title: const Text('目标语言',
+                        style: TextStyle(fontSize: 14.5)),
+                    trailing: Text(
+                      AppConstants.subtitleLangLabel(
+                          settings.subtitleTargetLang),
+                      style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
+                          color: seed),
+                    ),
+                    onTap: () async {
+                      final picked = await pickSubtitleTargetLang(
+                          sheetContext, settings.subtitleTargetLang);
+                      if (picked == null) return;
+                      await provider.setSubtitleTargetLang(picked);
+                      if (!mounted) return;
+                      setSheet(() {});
+                      _retranslateCurrentSubtitle();
+                    },
+                  ),
+                  const SizedBox(height: 8),
+                ],
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
   // ==================== 换集 / 播放源 ====================
 
   /// 换集统一入口：命中跨集预缓存则本地起播（免解析、免网络首缓冲）
@@ -715,6 +1036,16 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     _recoveryTimer = null;
     _errorWatchdog?.cancel();
     _errorWatchdog = null;
+    // 字幕翻译状态属于上一集：换集即重置（翻译序号一并作废）
+    _subSeq++;
+    _subLastRaw = '';
+    _subOriginal = '';
+    _subTranslated = '';
+    _subFailed = false;
+    _subSkipped = false;
+    _subHint = '';
+    _subHintTimer?.cancel();
+    _subHintTimer = null;
     setState(() {
       _episode = episode;
       _loading = true;
@@ -767,6 +1098,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
         setState(() => _embedVideoId = null);
       }
       await _applyMpvTweaks();
+      await _applySubtitleVisibility(); // 字幕翻译：开则隐藏 mpv 原生字幕
       if (!mounted || seq != _openSeq) return;
       // 网络流先改写为去广告清单：中插广告段会让 mpv 把流重启回 00:00
       // （"跳回开始播放"死循环，实测自然播放/seek 进广告段必触发）。
@@ -1691,6 +2023,8 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
               if (_loading) _buildLoading(),
               if (_error.isNotEmpty) _buildError(),
               _buildControls(context),
+              if (!_pipMode && !_loading && _error.isEmpty)
+                _buildSubtitleOverlay(context),
               if (!_pipMode) _buildPreloadHint(),
               if (!_pipMode && !_loading && _error.isEmpty)
                 _buildSlimProgress(context),
@@ -1753,6 +2087,75 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
                   child: Container(color: seed),
                 ),
               ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 字幕浮层：原文（可选）+ 译文 + 无字幕轨提示。
+  /// mpv 原生字幕在翻译开启时已隐藏（`sub-visibility=no`），
+  /// 位置/字号/双语排版统一由这里控制，避免与原生渲染错位。
+  Widget _buildSubtitleOverlay(BuildContext context) {
+    if (_pipMode || _isEmbed) return const SizedBox.shrink();
+    final settings = context.watch<SettingsProvider>();
+    if (!settings.subtitleTranslate) return const SizedBox.shrink();
+    final showTrans = _subTranslated.isNotEmpty;
+    // 显示原文：设置要求显示；或无需翻译/翻译失败时的兜底（避免空白）
+    final showOrig = _subOriginal.isNotEmpty &&
+        (settings.subtitleShowOriginal || _subSkipped || _subFailed);
+    if (!showOrig && !showTrans && _subHint.isEmpty) {
+      return const SizedBox.shrink(); // 翻译进行中且不显示原文：先留白
+    }
+    final bottomPad =
+        _fullscreen ? MediaQuery.paddingOf(context).bottom : 0.0;
+    return Positioned(
+      left: 24,
+      right: 24,
+      bottom: 92 + bottomPad, // 高于底部工具栏，低于画面中线
+      child: IgnorePointer(
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          decoration: BoxDecoration(
+            color: Colors.black45,
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (showOrig)
+                Text(
+                  _subOriginal,
+                  textAlign: TextAlign.center,
+                  maxLines: 3,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                      color: Colors.white70, fontSize: 13, height: 1.3),
+                ),
+              if (showOrig && showTrans) const SizedBox(height: 2),
+              if (showTrans)
+                Text(
+                  _subTranslated,
+                  textAlign: TextAlign.center,
+                  maxLines: 4,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 15.5,
+                    height: 1.35,
+                    fontWeight: FontWeight.w500,
+                    shadows: [
+                      Shadow(color: Colors.black87, blurRadius: 4),
+                    ],
+                  ),
+                ),
+              if (!showOrig && !showTrans)
+                Text(
+                  _subHint,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(color: Colors.white54, fontSize: 12),
+                ),
             ],
           ),
         ),
@@ -1907,6 +2310,19 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
                   fontWeight: FontWeight.w600),
             ),
           ),
+          if (!_isEmbed)
+            IconButton(
+              icon: Icon(
+                Icons.subtitles_rounded,
+                // 开启翻译时高亮，方便一眼看出当前字幕模式
+                color:
+                    context.watch<SettingsProvider>().subtitleTranslate
+                        ? Colors.white
+                        : Colors.white38,
+              ),
+              tooltip: '字幕翻译',
+              onPressed: _showSubtitleSheet,
+            ),
           if (!_isEmbed)
             IconButton(
               icon: const Icon(Icons.high_quality_rounded, color: Colors.white),
@@ -2100,6 +2516,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     }
     _progressTimer?.cancel();
     _hideTimer?.cancel();
+    _subHintTimer?.cancel();
     _recoveryTimer?.cancel();
     _errorWatchdog?.cancel();
     _embedWatchdog?.cancel();

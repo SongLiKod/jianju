@@ -22,6 +22,11 @@ class AppConstants {
   static const String keyPreloadLead = 'settings.preload_lead_sec';
   static const String keyBufferSecs = 'settings.buffer_secs';
   static const String keySlimProgress = 'settings.slim_progress';
+  // 字幕翻译（内嵌字幕轨自动识别源语言后译成目标语言）
+  static const String keySubtitleTranslate = 'settings.subtitle_translate';
+  static const String keySubtitleTargetLang = 'settings.subtitle_target_lang';
+  static const String keySubtitleShowOriginal =
+      'settings.subtitle_show_original';
   // 清晰度（详见 docs/简剧 - 清晰度增强方案.md）
   static const String keyLineQualityFirst = 'settings.line_quality_first';
   // 播放去广告
@@ -102,6 +107,34 @@ class AppConstants {
   static const bool defaultSlimProgress = true;
   /// 播放去广告默认开启（片头/中插/片尾广告会让 mpv 把流重启回 00:00）
   static const bool defaultStripAds = true;
+
+  // ==================== 字幕翻译 ====================
+  /// 字幕翻译默认关闭（片源无字幕轨时打开也无内容可译）
+  static const bool defaultSubtitleTranslate = false;
+  /// 翻译结果上方默认同时显示原字幕
+  static const bool defaultSubtitleShowOriginal = true;
+  /// 默认目标语言（简体中文）
+  static const String defaultSubtitleTargetLang = 'zh-CN';
+  /// 目标语言候选：code → 中文名（map 保序，遍历即为选项列表）
+  static const Map<String, String> subtitleLangLabels = {
+    'zh-CN': '简体中文',
+    'zh-TW': '繁体中文',
+    'en': '英语',
+    'ja': '日语',
+    'ko': '韩语',
+    'ru': '俄语',
+    'fr': '法语',
+    'de': '德语',
+    'es': '西班牙语',
+    'it': '意大利语',
+    'pt': '葡萄牙语',
+    'vi': '越南语',
+    'th': '泰语',
+  };
+
+  /// 目标语言显示名（未知 code 原样返回）
+  static String subtitleLangLabel(String code) =>
+      subtitleLangLabels[code] ?? code;
 
   // ==================== 清晰度（路径 A） ====================
   /// 路径 A：清晰度优先选线路（后台探测各线路码率，播放时按码率排序）

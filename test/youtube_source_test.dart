@@ -55,4 +55,42 @@ void main() {
       expect(d.bookId, startsWith('yt:'));
     }
   });
+
+  test('频道 RSS：解析 Atom Feed 并自动并入分集', () async {
+    const feed = '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" '
+        'xmlns="http://www.w3.org/2005/Atom">'
+        '<title>破晓动漫社</title>'
+        '<entry>'
+        '<yt:videoId>abcdefghijk</yt:videoId>'
+        '<title>MULTISUB《九天镇压之主角就应该无敌》第108集 全网独家</title>'
+        '<published>2026-10-01T00:00:00+00:00</published>'
+        '</entry>'
+        '<entry>'
+        '<yt:videoId>zzzzzzzzzzz</yt:videoId>'
+        '<title>《太子宁川》第1集 #别的剧</title>'
+        '<published>2026-09-30T00:00:00+00:00</published>'
+        '</entry>'
+        '</feed>';
+    final parsed = YouTubeSource.parseFeed(feed);
+    expect(parsed.length, 2);
+    expect(parsed.first.videoId, 'abcdefghijk');
+    expect(parsed.first.title, contains('九天镇压'));
+    // 非法 XML 返回空
+    expect(YouTubeSource.parseFeed('not xml at all'), isEmpty);
+
+    // 注入订阅频道：命中本剧标题的并入分集，无关剧（串台）不并入
+    YouTubeSource.debugSetFeed('UC80ztI40QAXzWL94eoRzWow', parsed);
+    final res = await YouTubeSource.detail('yt:jiutian');
+    final ids = [for (final e in res.episodes) e.itemId];
+    expect(ids, contains('yt:abcdefghijk'), reason: '频道新集应自动并入');
+    expect(ids, isNot(contains('yt:zzzzzzzzzzz')), reason: '其它剧不应串台');
+    expect(res.episodes.length, res.drama!.episodeCount);
+
+    // 清空缓存后恢复静态目录
+    YouTubeSource.debugClearFeeds();
+    final after = await YouTubeSource.detail('yt:jiutian');
+    expect([for (final e in after.episodes) e.itemId],
+        isNot(contains('yt:abcdefghijk')));
+  });
 }

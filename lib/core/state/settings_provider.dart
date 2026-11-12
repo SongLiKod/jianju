@@ -16,6 +16,9 @@ class SettingsProvider extends ChangeNotifier {
   int _preloadLeadSec = AppConstants.defaultPreloadLeadSec;
   int _bufferSecs = AppConstants.defaultBufferSecs;
   bool _slimProgress = AppConstants.defaultSlimProgress;
+  bool _subtitleTranslate = AppConstants.defaultSubtitleTranslate;
+  String _subtitleTargetLang = AppConstants.defaultSubtitleTargetLang;
+  bool _subtitleShowOriginal = AppConstants.defaultSubtitleShowOriginal;
   int _searchLimit = AppConstants.defaultSearchLimit;
   bool _lineQualityFirst = AppConstants.defaultLineQualityFirst;
   bool _stripAds = AppConstants.defaultStripAds;
@@ -43,6 +46,15 @@ class SettingsProvider extends ChangeNotifier {
 
   /// 底部细进度条常显
   bool get slimProgress => _slimProgress;
+
+  /// 字幕翻译总开关（打开后自动识别字幕语言并译成目标语言）
+  bool get subtitleTranslate => _subtitleTranslate;
+
+  /// 字幕目标语言（AppConstants.subtitleLangLabels 的 code）
+  String get subtitleTargetLang => _subtitleTargetLang;
+
+  /// 译文上方是否同时显示原字幕
+  bool get subtitleShowOriginal => _subtitleShowOriginal;
 
   /// 跨站搜索最多展示的条数
   int get searchLimit => _searchLimit;
@@ -84,6 +96,9 @@ class SettingsProvider extends ChangeNotifier {
     _preloadLeadSec = SettingsService.preloadLeadSec;
     _bufferSecs = SettingsService.bufferSecs;
     _slimProgress = SettingsService.slimProgress;
+    _subtitleTranslate = SettingsService.subtitleTranslate;
+    _subtitleTargetLang = SettingsService.subtitleTargetLang;
+    _subtitleShowOriginal = SettingsService.subtitleShowOriginal;
     _searchLimit = SettingsService.searchLimit;
     _lineQualityFirst = SettingsService.lineQualityFirst;
     _stripAds = SettingsService.stripAds;
@@ -138,6 +153,31 @@ class SettingsProvider extends ChangeNotifier {
     _slimProgress = v;
     notifyListeners();
     await SettingsService.setSlimProgress(v);
+  }
+
+  /// 字幕翻译总开关
+  Future<void> setSubtitleTranslate(bool v) async {
+    debugPrint('[SET] subtitleTranslate -> $v');
+    _subtitleTranslate = v;
+    notifyListeners();
+    await SettingsService.setSubtitleTranslate(v);
+  }
+
+  /// 字幕目标语言（白名单校验，未知 code 忽略）
+  Future<void> setSubtitleTargetLang(String lang) async {
+    if (!AppConstants.subtitleLangLabels.containsKey(lang)) return;
+    debugPrint('[SET] subtitleTargetLang -> $lang');
+    _subtitleTargetLang = lang;
+    notifyListeners();
+    await SettingsService.setSubtitleTargetLang(lang);
+  }
+
+  /// 译文上方是否同时显示原字幕
+  Future<void> setSubtitleShowOriginal(bool v) async {
+    debugPrint('[SET] subtitleShowOriginal -> $v');
+    _subtitleShowOriginal = v;
+    notifyListeners();
+    await SettingsService.setSubtitleShowOriginal(v);
   }
 
   /// 路径 A：清晰度优先选线路（下次解析线路时生效）
