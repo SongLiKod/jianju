@@ -6,6 +6,7 @@ import 'package:provider/provider.dart';
 import '../../core/constants/app_constants.dart';
 import '../../core/services/cache_service.dart';
 import '../../core/services/device_service.dart';
+import '../../core/services/download_service.dart';
 import '../../core/services/play_lines.dart';
 import '../../core/services/prebuffer_service.dart';
 import '../../core/services/token_service.dart';
@@ -18,6 +19,7 @@ import '../../widgets/clickable.dart';
 import '../../widgets/subtitle_lang_picker.dart';
 import '../../widgets/update_flow.dart';
 import '../discovery/site_discovery_page.dart';
+import '../downloads/downloads_page.dart';
 
 /// 设置页面（所有用户可修改配置项统一收纳于此，全局默认值以本页为准）
 ///
@@ -84,7 +86,7 @@ class _SettingsPageState extends State<SettingsPage> {
     await PrebufferService.clear();
     if (!mounted) return;
     setState(() => _cacheSize = '0 B');
-    _toast('缓存已清除（图片 + 跨集预缓存）');
+    _toast('缓存已清除（图片 + 跨集预缓存，离线下载不受影响）');
   }
 
   Future<void> _resetDeviceId() async {
@@ -562,6 +564,33 @@ class _SettingsPageState extends State<SettingsPage> {
                 trailing: Icon(Icons.chevron_right_rounded,
                     color: outline.withValues(alpha: 0.6)),
                 onTap: _clearCache,
+              ),
+              ListenableBuilder(
+                listenable: DownloadService.instance,
+                builder: (context, _) {
+                  final svc = DownloadService.instance;
+                  return ListTile(
+                    contentPadding:
+                        const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
+                    leading: Icon(Icons.download_for_offline_outlined,
+                        color: outline, size: 22),
+                    title: const Text('离线下载管理',
+                        style: TextStyle(fontSize: 15)),
+                    subtitle: Text(
+                      svc.tasks.isEmpty
+                          ? '暂无离线下载，清除缓存不会删除已下载视频'
+                          : '已完成 ${svc.completedCount} 集 · '
+                              '${CacheService.formatSize(svc.totalBytes)}'
+                              '（清除缓存不会删除）',
+                      style: TextStyle(fontSize: 12, color: outline),
+                    ),
+                    trailing: Icon(Icons.chevron_right_rounded,
+                        color: outline.withValues(alpha: 0.6)),
+                    onTap: () => Navigator.of(context).push(
+                      MaterialPageRoute(builder: (_) => const DownloadsPage()),
+                    ),
+                  );
+                },
               ),
             ],
           ),

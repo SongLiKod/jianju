@@ -51,6 +51,13 @@
 - 跨集预缓存：缓冲时长可选 **10 / 20 / 60 / 180 秒**，设置为 60s 或以上时自动预下载下一集
 - 预缓存与播放共用同一套清单改写逻辑，预下载的片段不会是广告
 
+### 离线下载（用户主动选择）
+- 详情页 / 播放页 / 分集列表可逐集或整剧下载可播分集，`我的 → 离线下载`、`设置 → 缓存管理` 统一管理
+- 全局串行队列（避免与播放抢带宽），实时显示排队 / 下载中百分比 / 已下载 / 失败原因，支持取消、重试、删除、清空
+- 下载引擎 `media_downloader.dart` 与预缓存同一套去广告规则与请求头：直链整文件下载，HLS 剔除广告分片后拼接；加密流给出明确提示
+- 文件保存在应用私有目录 `downloads/`，**清除缓存不会删除离线下载**；下载完成的分集在播放器优先本地起播，`离线下载` 页可直接离线连播，不依赖详情页网络
+- 使用 **YouTube 正版源**（在线嵌入播放）的分集不支持离线下载，界面会明确提示
+
 ### 主题与布局
 - 浅色 / 深色 / 跟随系统
 - 自定义主题主色（预设色板，切换实时生效、永久保存）
@@ -235,15 +242,15 @@ jianju/
 │  │  ├─ constants/
 │  │  │  ├─ api_constants.dart       # 接口地址/路径集中管理
 │  │  │  └─ app_constants.dart       # 使用声明、各类上限常量
-│  │  ├─ models/                     # drama / episode / history_entry
+│  │  ├─ models/                     # drama / episode / history_entry / download_task
 │  │  ├─ network/                    # dio 封装、请求节流
-│  │  ├─ services/                   # 数据源、播放头、预缓存、收藏、历史、
-│  │  │                              # 设置、设备、Token、托盘、窗口、更新…
+│  │  ├─ services/                   # 数据源、播放头、预缓存、离线下载、收藏、
+│  │  │                              # 历史、设置、设备、Token、托盘、窗口、更新…
 │  │  ├─ state/                      # settings / theme provider
 │  │  ├─ theme/                      # 主题与色板
 │  │  └─ utils/
-│  ├─ pages/                         # home search category rank detail
-│  │                                  # player favorites history settings mine
+│  ├─ pages/                         # home search category rank detail player
+│  │                                  # favorites history downloads settings mine
 │  └─ widgets/                       # update_flow 等通用组件
 ├─ android/                          # 原生壳、Manifest、PackageInstaller 通道
 ├─ windows/                          # 桌面壳

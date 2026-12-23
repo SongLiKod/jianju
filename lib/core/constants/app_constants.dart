@@ -79,6 +79,7 @@ class AppConstants {
   static const String keyFavorites = 'local.favorites';
   static const String keyHistory = 'local.history';
   static const String keySearchHistory = 'local.search_history';
+  static const String keyDownloads = 'local.downloads';
 
   // ==================== 本地数据限制 ====================
   /// 历史/收藏最多保留条数（防本地数据无限膨胀）

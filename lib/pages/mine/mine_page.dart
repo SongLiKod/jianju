@@ -2,12 +2,15 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../../core/constants/app_constants.dart';
+import '../../core/services/cache_service.dart';
+import '../../core/services/download_service.dart';
 import '../../core/services/favorite_service.dart';
 import '../../core/services/history_service.dart';
 import '../../core/state/theme_provider.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/theme/responsive.dart';
 import '../../widgets/brand_icon.dart';
+import '../downloads/downloads_page.dart';
 import '../favorites/favorites_page.dart';
 import '../history/history_page.dart';
 import '../settings/settings_page.dart';
@@ -70,6 +73,26 @@ class MinePage extends StatelessWidget {
               onTap: () => Navigator.of(context).push(
                 MaterialPageRoute(builder: (_) => const HistoryPage()),
               ),
+            ),
+            ListenableBuilder(
+              listenable: DownloadService.instance,
+              builder: (context, _) {
+                final svc = DownloadService.instance;
+                final total = svc.tasks.length;
+                final subtitle = total == 0
+                    ? '暂无离线下载'
+                    : '已完成 ${svc.completedCount}/$total 集'
+                        '${svc.activeCount > 0 ? ' · 下载中 ${svc.activeCount} 集' : ''}'
+                        ' · ${CacheService.formatSize(svc.totalBytes)}';
+                return _Tile(
+                  icon: Icons.download_for_offline_outlined,
+                  title: '离线下载',
+                  subtitle: subtitle,
+                  onTap: () => Navigator.of(context).push(
+                    MaterialPageRoute(builder: (_) => const DownloadsPage()),
+                  ),
+                );
+              },
             ),
             _Tile(
               icon: Icons.settings_outlined,

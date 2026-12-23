@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 
 import 'app.dart';
 import 'core/services/device_service.dart';
+import 'core/services/download_service.dart';
 import 'core/services/favorite_service.dart';
 import 'core/services/history_service.dart';
 import 'core/services/search_history_service.dart';
@@ -36,6 +37,7 @@ Future<void> main() async {
   FavoriteService.init();
   HistoryService.init();
   SearchHistoryService.init();
+  await DownloadService.instance.init();
 
   final themeProvider = ThemeProvider()..load();
   final settingsProvider = SettingsProvider()..load();

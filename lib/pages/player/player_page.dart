@@ -11,9 +11,11 @@ import 'package:window_manager/window_manager.dart';
 
 import '../../core/constants/api_constants.dart';
 import '../../core/constants/app_constants.dart';
+import '../../core/models/download_task.dart';
 import '../../core/models/drama.dart';
 import '../../core/models/episode.dart';
 import '../../core/services/api_service.dart';
+import '../../core/services/download_service.dart';
 import '../../core/services/history_service.dart';
 import '../../core/services/pip_service.dart';
 import '../../core/services/play_headers.dart';
@@ -90,6 +92,9 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
 
   /// 本次 open 实际使用的直链：失败时用它自检原因、换线时排除它
   String? _lastPlayUrl;
+
+  /// 最近一次打不开的本地文件路径：跳过它改走在线源，避免反复死循环
+  String? _failedLocalPath;
 
   /// 加载期（_loading 为 true）收到的「Failed to open」：挂起，
   /// open 流程收尾时再触发自动换线，避免错误被 _loading 门槛吞掉
@@ -360,6 +365,14 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   /// 转错误页，并用与播放器一致的请求头自检一次，把原因（403 防盗链/
   /// 地址失效/网络不通）补进错误文案，便于判断该换线路还是该检查网络
   Future<void> _onOpenFailed(String e) async {
+    // 本地文件（离线下载/缓存）打不开：记下坏路径并自动改走在线播放
+    final prevUrl = _lastPlayUrl;
+    if (prevUrl != null && !prevUrl.startsWith('http')) {
+      _failedLocalPath = prevUrl;
+      debugPrint('[EP] 本地文件打不开，自动切换在线源: $prevUrl');
+      await _openEpisode(_episode, resumeAt: _position);
+      return;
+    }
     // 本地改写清单（剔广告）起播失败：清单里取不到密钥/内容不可识别时，
     // 已验证的原始网络流可以直起——先回退它重试一次，不计入换线预算
     if (_playedRewritten && !_rewrittenRetried) {
@@ -620,9 +633,8 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   }
 
   Future<void> _preload(Episode next, int seq) async {
-    // 跨集预缓存已就位：本地文件可直接开播，无需再解析直链
-    final local =
-        await PrebufferService.localPathFor(widget.drama.bookId, next.index);
+    // 离线下载/跨集预缓存已就位：本地文件可直接开播，无需再解析直链
+    final local = await _localPathFor(next);
     if (local != null && mounted && seq == _openSeq) {
       setState(() {
         _preloadedUrl = null;
@@ -983,10 +995,22 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
 
   // ==================== 换集 / 播放源 ====================
 
-  /// 换集统一入口：命中跨集预缓存则本地起播（免解析、免网络首缓冲）
+  /// 优先取本集已完成的本地文件：离线下载（永久）优先于跨集预缓存（临时）
+  Future<String?> _localPathFor(Episode ep) async {
+    final downloaded =
+        DownloadService.instance.completedPathFor(widget.drama.bookId, ep.index);
+    if (downloaded != null && downloaded != _failedLocalPath) {
+      return downloaded;
+    }
+    final cached = await PrebufferService.localPathFor(
+        widget.drama.bookId, ep.index);
+    if (cached != null && cached != _failedLocalPath) return cached;
+    return null;
+  }
+
+  /// 换集统一入口：命中离线下载/跨集预缓存则本地起播（免解析、免网络首缓冲）
   Future<void> _openEpisodeSmart(Episode ep) async {
-    final local =
-        await PrebufferService.localPathFor(widget.drama.bookId, ep.index);
+    final local = await _localPathFor(ep);
     if (!mounted) return;
     await _openEpisode(ep, localPath: local);
   }
@@ -1068,11 +1092,23 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     if (!mounted || seq != _openSeq) return;
     _startProgressSaving();
     try {
-      // 1) 获取播放直链：本地缓存 > 预载直链 > 官方直链/线路竞速
+      // 1) 获取播放直链：离线下载/本地缓存 > 预载直链 > 官方直链/线路竞速
+      var effectiveLocal = localPath;
+      if (effectiveLocal == null) {
+        effectiveLocal = DownloadService.instance
+            .completedPathFor(widget.drama.bookId, episode.index);
+      }
+      if (effectiveLocal == null) {
+        effectiveLocal = await PrebufferService.localPathFor(
+            widget.drama.bookId, episode.index);
+      }
+      if (!mounted || seq != _openSeq) return;
       final String playUrl;
-      if (localPath != null && File(localPath).existsSync()) {
-        debugPrint('[PBF] #${episode.index} 本地缓存起播（跳过解析）');
-        playUrl = localPath;
+      if (effectiveLocal != null &&
+          effectiveLocal != _failedLocalPath &&
+          File(effectiveLocal).existsSync()) {
+        debugPrint('[EP] #${episode.index} 本地文件起播（跳过解析）');
+        playUrl = effectiveLocal;
       } else if (presetUrl != null) {
         debugPrint('[EP] #${episode.index} 使用预载直链（跳过解析）');
         playUrl = presetUrl;
@@ -1370,13 +1406,12 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     if (!mounted || seq != _openSeq) return;
     final next = _nextPlayable;
     if (next != null) {
-      final local = await PrebufferService.localPathFor(
-          widget.drama.bookId, next.index);
+      final local = await _localPathFor(next);
       final preset = _preloadReady && _preloadedIndex == next.index
           ? _preloadedUrl
           : null;
       if (local != null) {
-        debugPrint('[PBF] 结尾用本地缓存开 #${next.index}');
+        debugPrint('[EP] 结尾用本地文件开 #${next.index}');
       } else if (preset != null) {
         debugPrint('[PRE] 结尾用预载直链开 #${next.index}');
       }
@@ -1709,6 +1744,118 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     );
   }
 
+  // ==================== 离线下载 ====================
+
+  void _downloadSnack(String text) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+        content: Text(text),
+        behavior: SnackBarBehavior.floating,
+        duration: const Duration(seconds: 2),
+      ));
+  }
+
+  /// 当前分集下载按钮的切换逻辑：未下载→入队；下载中→取消；失败→重试；
+  /// 已完成→确认删除
+  Future<void> _toggleDownloadEpisode(Episode ep) async {
+    if (YouTubeSource.hasPrefix(ep.itemId)) {
+      _downloadSnack('YouTube 正版源为在线嵌入播放，不支持离线下载');
+      return;
+    }
+    if (!ep.playable) {
+      _downloadSnack('该集未解锁，暂不支持下载');
+      return;
+    }
+    final svc = DownloadService.instance;
+    final task = svc.taskOf(widget.drama.bookId, ep.index);
+    try {
+      if (task == null) {
+        await svc.enqueue(widget.drama, ep);
+        debugPrint('[DL] 播放页加入下载 #${ep.index}');
+        _downloadSnack('第${ep.index}集已加入下载队列');
+        return;
+      }
+      if (task.status == DownloadStatus.completed) {
+        final ok = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('已下载本集', style: TextStyle(fontSize: 17)),
+            content: Text('第${ep.index}集已保存到本地，可离线播放。确定删除本地下载吗？',
+                style: const TextStyle(fontSize: 14)),
+            shape:
+                RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+            actions: [
+              TextButton(
+                  onPressed: () => Navigator.pop(ctx, false),
+                  child: const Text('保留')),
+              FilledButton(
+                  onPressed: () => Navigator.pop(ctx, true),
+                  child: const Text('删除')),
+            ],
+          ),
+        );
+        if (ok == true) {
+          await svc.remove(task.id);
+          _downloadSnack('已删除第${ep.index}集下载');
+        }
+      } else if (task.status == DownloadStatus.failed) {
+        await svc.retry(task.id);
+        _downloadSnack('第${ep.index}集已重新加入下载队列');
+      } else {
+        await svc.cancel(task.id);
+        _downloadSnack('已取消第${ep.index}集下载');
+      }
+    } on UnsupportedError catch (e) {
+      _downloadSnack(e
+          .toString()
+          .replaceFirst('Unsupported operation: ', ''));
+    } catch (e) {
+      _downloadSnack('操作失败：$e');
+    }
+  }
+
+  Widget _buildDownloadToolButton(BuildContext context) {
+    if (_isEmbed) return const SizedBox.shrink();
+    return ListenableBuilder(
+      listenable: DownloadService.instance,
+      builder: (context, _) {
+        final task = DownloadService.instance
+            .taskOf(widget.drama.bookId, _episode.index);
+        var icon = Icons.download_rounded;
+        var label = '下载';
+        if (task != null) {
+          if (task.status == DownloadStatus.completed) {
+            icon = Icons.download_done_rounded;
+            label = '已下载';
+          } else if (task.status == DownloadStatus.failed) {
+            icon = Icons.refresh_rounded;
+            label = '重试';
+          } else if (task.status == DownloadStatus.queued) {
+            icon = Icons.hourglass_top_rounded;
+            label = '排队';
+          } else {
+            icon = Icons.downloading_rounded;
+            label = task.progress > 0
+                ? '${(task.progress * 100).round()}%'
+                : '下载中';
+          }
+        }
+        if (MediaQuery.sizeOf(context).width < 380) {
+          if (label == '下载中') label = '下载';
+          if (label == '已下载') label = '已下';
+        }
+        return _toolButton(
+          context,
+          icon,
+          label,
+          () => _toggleDownloadEpisode(_episode),
+        );
+      },
+    );
+  }
+
   // ==================== 分集列表 ====================
 
   /// 已跨集预缓存到本地的集号（选集列表"已缓存"标记）
@@ -1760,59 +1907,50 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
                 ),
                 const Divider(height: 1),
                 Expanded(
-                  child: ListView.builder(
-                    itemCount: widget.episodes.length,
-                    itemBuilder: (context, index) {
-                      final ep = widget.episodes[index];
-                      final current = ep.index == _episode.index;
-                      final locked = !ep.playable;
-                      return ListTile(
-                        dense: true,
-                        selected: current,
-                        selectedColor: seed,
-                        enabled: !locked,
-                        leading: current
-                            ? Icon(Icons.play_arrow_rounded, color: seed, size: 20)
-                            : SizedBox(
-                                width: 20,
-                                child: Text('${ep.index}',
-                                    textAlign: TextAlign.center,
-                                    style: const TextStyle(
-                                        fontSize: 12,
-                                        color: Colors.grey)),
+                  child: ListenableBuilder(
+                    listenable: DownloadService.instance,
+                    builder: (context, _) {
+                      return ListView.builder(
+                        itemCount: widget.episodes.length,
+                        itemBuilder: (context, index) {
+                          final ep = widget.episodes[index];
+                          final current = ep.index == _episode.index;
+                          final locked = !ep.playable;
+                          return ListTile(
+                            dense: true,
+                            selected: current,
+                            selectedColor: seed,
+                            enabled: !locked,
+                            leading: current
+                                ? Icon(Icons.play_arrow_rounded,
+                                    color: seed, size: 20)
+                                : SizedBox(
+                                    width: 20,
+                                    child: Text('${ep.index}',
+                                        textAlign: TextAlign.center,
+                                        style: const TextStyle(
+                                            fontSize: 12,
+                                            color: Colors.grey)),
+                                  ),
+                            title: Text(
+                              '第${ep.index}集 ${ep.title == '第${ep.index}集' ? '' : ep.title}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 14,
+                                fontWeight:
+                                    current ? FontWeight.w700 : FontWeight.w400,
                               ),
-                        title: Text(
-                          '第${ep.index}集 ${ep.title == '第${ep.index}集' ? '' : ep.title}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 14,
-                            fontWeight: current ? FontWeight.w700 : FontWeight.w400,
-                          ),
-                        ),
-                        trailing: locked
-                            ? const Icon(Icons.lock_outline_rounded,
-                                size: 16, color: Colors.grey)
-                            : (_cachedEps.contains(ep.index)
-                                ? Container(
-                                    padding: const EdgeInsets.symmetric(
-                                        horizontal: 6, vertical: 2),
-                                    decoration: BoxDecoration(
-                                      color: Colors.green.withValues(alpha: 0.15),
-                                      borderRadius: BorderRadius.circular(8),
-                                    ),
-                                    child: const Text('已缓存',
-                                        style: TextStyle(
-                                            fontSize: 10,
-                                            color: Colors.green)),
-                                  )
-                                : null),
-                        onTap: locked
-                            ? null
-                            : () {
-                                Navigator.pop(sheetContext);
-                                _openEpisodeSmart(ep);
-                              },
+                            ),
+                            trailing: _episodeSheetTrailing(ep, locked, seed),
+                            onTap: locked
+                                ? null
+                                : () {
+                                    Navigator.pop(sheetContext);
+                                    _openEpisodeSmart(ep);
+                                  },
+                          );
+                        },
                       );
                     },
                   ),
@@ -1822,6 +1960,72 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
           ),
         );
       },
+    );
+  }
+
+  Widget? _episodeSheetTrailing(Episode ep, bool locked, Color seed) {
+    if (locked) {
+      return const Icon(Icons.lock_outline_rounded,
+          size: 16, color: Colors.grey);
+    }
+    if (YouTubeSource.hasPrefix(ep.itemId)) {
+      return const SizedBox.shrink();
+    }
+    final svc = DownloadService.instance;
+    final task = svc.taskOf(widget.drama.bookId, ep.index);
+    Widget? badge;
+    IconData actionIcon;
+    String actionTip;
+    if (task == null) {
+      if (_cachedEps.contains(ep.index)) {
+        badge = _badge('已缓存', Colors.green);
+      }
+      actionIcon = Icons.download_rounded;
+      actionTip = '下载本集';
+    } else if (task.status == DownloadStatus.completed) {
+      badge = _badge('已下载', Colors.green);
+      actionIcon = Icons.delete_outline_rounded;
+      actionTip = '删除下载';
+    } else if (task.status == DownloadStatus.downloading) {
+      badge = _badge(
+        task.progress > 0 ? '${(task.progress * 100).round()}%' : '下载中',
+        seed,
+      );
+      actionIcon = Icons.close_rounded;
+      actionTip = '取消下载';
+    } else if (task.status == DownloadStatus.queued) {
+      badge = _badge('排队', seed);
+      actionIcon = Icons.close_rounded;
+      actionTip = '取消下载';
+    } else {
+      badge = _badge('失败', Colors.redAccent);
+      actionIcon = Icons.refresh_rounded;
+      actionTip = '重试';
+    }
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (badge != null) badge,
+        IconButton(
+          tooltip: actionTip,
+          visualDensity: VisualDensity.compact,
+          constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+          padding: EdgeInsets.zero,
+          icon: Icon(actionIcon, size: 20, color: seed),
+          onPressed: () => _toggleDownloadEpisode(ep),
+        ),
+      ],
+    );
+  }
+
+  Widget _badge(String text, Color color) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.15),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Text(text, style: TextStyle(fontSize: 10, color: color)),
     );
   }
 
@@ -2346,6 +2550,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   }
 
   Widget _buildBottomBar(BuildContext context) {
+    final compact = MediaQuery.sizeOf(context).width < 380;
     final pos = _dragValue != null
         ? Duration(milliseconds: (_dragValue! * _duration.inMilliseconds).round())
         : _position;
@@ -2422,7 +2627,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
                     style: const TextStyle(color: Colors.white, fontSize: 11.5)),
               ],
             ),
-            // 工具栏：倍速 / 音量 / 上一集 / 下一集 / 全屏
+            // 工具栏：倍速 / 音量 / 上一集 / 下一集 / 下载 / 全屏
             Row(
               children: [
                 _toolButton(context, Icons.speed_rounded, _speedLabel(_speed), _pickSpeed),
@@ -2432,23 +2637,24 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
                     '音量',
                     _adjustVolume),
                 _toolButton(context, Icons.skip_previous_rounded,
-                    _prevEpisode != null ? '上一集' : '',
+                    _prevEpisode != null ? (compact ? '上集' : '上一集') : '',
                     _prevEpisode != null
                         ? () => _openEpisodeSmart(_prevEpisode!)
                         : null),
                 _toolButton(
                     context,
                     Icons.skip_next_rounded,
-                    _hasNextPlayable ? '下一集' : '',
+                    _hasNextPlayable ? (compact ? '下集' : '下一集') : '',
                     _hasNextPlayable
                         ? () => _openEpisodeSmart(_nextPlayable!)
                         : null),
                 const Spacer(),
+                _buildDownloadToolButton(context),
                 if (PipService.isSupported && !_isEmbed)
                   _toolButton(
                       context,
                       Icons.picture_in_picture_alt_rounded,
-                      '弹窗播放',
+                      compact ? '小窗' : '弹窗播放',
                       _playing && !_loading
                           ? () {
                               setState(() => _controlsVisible = false);
@@ -2478,7 +2684,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
         borderRadius: BorderRadius.circular(8),
         onTap: onTap,
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [

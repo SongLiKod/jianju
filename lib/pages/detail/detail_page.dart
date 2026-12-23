@@ -4,7 +4,9 @@ import 'package:provider/provider.dart';
 import '../../core/models/drama.dart';
 import '../../core/models/episode.dart';
 import '../../core/models/history_entry.dart';
+import '../../core/models/download_task.dart';
 import '../../core/services/api_service.dart';
+import '../../core/services/download_service.dart';
 import '../../core/services/favorite_service.dart';
 import '../../core/services/history_service.dart';
 import '../../core/state/theme_provider.dart';
@@ -12,6 +14,7 @@ import '../../core/theme/app_theme.dart';
 import '../../core/theme/responsive.dart';
 import '../../widgets/clickable.dart';
 import '../../widgets/cover_image.dart';
+import '../../widgets/download_episode_sheet.dart';
 import '../../widgets/state_views.dart';
 import '../player/player_page.dart';
 
@@ -135,7 +138,13 @@ class _DetailPageState extends State<DetailPage> {
     final isFav = _drama != null && FavoriteService.isFavorite(_drama!.bookId);
 
     return Scaffold(
-      appBar: AppBar(title: const Text('短剧详情')),
+      appBar: AppBar(
+        title: const Text('短剧详情'),
+        actions: [
+          if (_drama != null) _buildDownloadButton(context, _drama!),
+          const SizedBox(width: 4),
+        ],
+      ),
       body: _loading
           ? const LoadingView()
           : _error
@@ -276,6 +285,46 @@ class _DetailPageState extends State<DetailPage> {
     );
   }
 
+  Widget _buildDownloadButton(BuildContext context, Drama drama) {
+    return ListenableBuilder(
+      listenable: DownloadService.instance,
+      builder: (context, _) {
+        final svc = DownloadService.instance;
+        final tasks =
+            svc.tasks.where((t) => t.bookId == drama.bookId).toList();
+        final active = tasks.where((t) => t.isActive).length;
+        final done = tasks
+            .where((t) =>
+                t.isCompleted &&
+                svc.completedPathFor(t.bookId, t.episodeIndex) != null)
+            .length;
+        final seed = AppPalette.colors[
+                context.watch<ThemeProvider>().colorIndex]
+            .color;
+        final icon = active > 0
+            ? Icons.downloading_rounded
+            : (done > 0
+                ? Icons.download_done_rounded
+                : Icons.download_outlined);
+        final tip = active > 0
+            ? '下载中 $active 集 · 点击管理下载'
+            : (done > 0 ? '已下载 $done 集 · 点击查看' : '下载分集');
+        return IconButton(
+          tooltip: tip,
+          icon: Icon(
+            icon,
+            color: active > 0 || done > 0 ? seed : null,
+          ),
+          onPressed: () => showEpisodeDownloadSheet(
+            context: context,
+            drama: drama,
+            episodes: _episodes,
+          ),
+        );
+      },
+    );
+  }
+
   Widget _chip(BuildContext context, String text) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     return Container(
@@ -361,61 +410,96 @@ class _DetailPageState extends State<DetailPage> {
           child: Text('分集列表（共${_episodes.length}集）',
               style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700)),
         ),
-        GridView.builder(
-          shrinkWrap: true,
-          physics: const NeverScrollableScrollPhysics(),
-          padding: const EdgeInsets.symmetric(horizontal: 16),
-          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-            crossAxisCount: columns,
-            mainAxisSpacing: 8,
-            crossAxisSpacing: 8,
-            childAspectRatio: 1.9,
-          ),
-          itemCount: _episodes.length,
-          itemBuilder: (context, index) {
-            final ep = _episodes[index];
-            final watched = record != null && ep.index < record.lastEpisodeIndex;
-            final playing = record != null && ep.index == record.lastEpisodeIndex;
-            final locked = !ep.playable;
-            final seed = AppPalette.colors[context.watch<ThemeProvider>().colorIndex].color;
-            return Material(
-              color: playing
-                  ? seed.withValues(alpha: 0.16)
-                  : (isDark ? Colors.white10 : Colors.black.withValues(alpha: 0.045)),
-              borderRadius: BorderRadius.circular(10),
-              child: InkWell(
-                borderRadius: BorderRadius.circular(10),
-                onTap: () => _play(ep),
-                child: Center(
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (locked) ...[
-                        Icon(Icons.lock_outline_rounded,
-                            size: 12, color: secondary),
-                        const SizedBox(width: 2),
-                      ],
-                      Flexible(
-                        child: Text(
-                          '第${ep.index}集',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            fontWeight:
-                                playing ? FontWeight.w700 : FontWeight.w500,
-                            color: locked
-                                ? secondary.withValues(alpha: 0.6)
-                                : (playing
-                                    ? seed
-                                    : (watched ? secondary : null)),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
+        ListenableBuilder(
+          listenable: DownloadService.instance,
+          builder: (context, _) {
+            final svc = DownloadService.instance;
+            return GridView.builder(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: columns,
+                mainAxisSpacing: 8,
+                crossAxisSpacing: 8,
+                childAspectRatio: 1.9,
               ),
+              itemCount: _episodes.length,
+              itemBuilder: (context, index) {
+                final ep = _episodes[index];
+                final watched =
+                    record != null && ep.index < record.lastEpisodeIndex;
+                final playing =
+                    record != null && ep.index == record.lastEpisodeIndex;
+                final locked = !ep.playable;
+                final seed = AppPalette.colors[
+                        context.watch<ThemeProvider>().colorIndex]
+                    .color;
+                final task = svc.taskOf(widget.bookId, ep.index);
+                return Material(
+                  color: playing
+                      ? seed.withValues(alpha: 0.16)
+                      : (isDark
+                          ? Colors.white10
+                          : Colors.black.withValues(alpha: 0.045)),
+                  borderRadius: BorderRadius.circular(10),
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(10),
+                    onTap: () => _play(ep),
+                    onLongPress: () => showEpisodeDownloadSheet(
+                      context: context,
+                      drama: _drama!,
+                      episodes: _episodes,
+                    ),
+                    child: Center(
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (locked) ...[
+                            Icon(Icons.lock_outline_rounded,
+                                size: 12, color: secondary),
+                            const SizedBox(width: 2),
+                          ],
+                          Flexible(
+                            child: Text(
+                              '第${ep.index}集',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: playing
+                                    ? FontWeight.w700
+                                    : FontWeight.w500,
+                                color: locked
+                                    ? secondary.withValues(alpha: 0.6)
+                                    : (playing
+                                        ? seed
+                                        : (watched ? secondary : null)),
+                              ),
+                            ),
+                          ),
+                          if (task != null && !locked) ...[
+                            const SizedBox(width: 2),
+                            Icon(
+                              task.status == DownloadStatus.completed
+                                  ? Icons.download_done_rounded
+                                  : task.status == DownloadStatus.failed
+                                      ? Icons.error_outline_rounded
+                                      : Icons.downloading_rounded,
+                              size: 11,
+                              color: task.status == DownloadStatus.completed
+                                  ? Colors.green
+                                  : task.status == DownloadStatus.failed
+                                      ? Colors.redAccent
+                                      : seed,
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ),
+                );
+              },
             );
           },
         ),
