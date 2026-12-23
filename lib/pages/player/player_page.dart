@@ -1768,8 +1768,35 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     final task = svc.taskOf(widget.drama.bookId, ep.index);
     try {
       if (task == null) {
-        await svc.enqueue(widget.drama, ep);
-        debugPrint('[DL] 播放页加入下载 #${ep.index}');
+        // 复用当前播放已解析的地址 / 本地缓存，避免下载时再依赖解析 API
+        String? sourceUrl;
+        String? localPath;
+        if (ep.index == _episode.index) {
+          final last = _lastPlayUrl;
+          if (last != null &&
+              (last.startsWith('http://') || last.startsWith('https://'))) {
+            sourceUrl = last;
+          } else if (last != null && File(last).existsSync()) {
+            localPath = last;
+          }
+        }
+        if (sourceUrl == null &&
+            localPath == null &&
+            _preloadReady &&
+            _preloadedIndex == ep.index &&
+            _preloadedUrl != null &&
+            _preloadedUrl!.startsWith('http')) {
+          sourceUrl = _preloadedUrl;
+        }
+        await svc.enqueue(
+          widget.drama,
+          ep,
+          sourceUrl: sourceUrl,
+          localPath: localPath,
+        );
+        debugPrint('[DL] 播放页加入下载 #${ep.index}'
+            '${sourceUrl != null ? ' reuse-url' : ''}'
+            '${localPath != null ? ' reuse-local' : ''}');
         _downloadSnack('第${ep.index}集已加入下载队列');
         return;
       }

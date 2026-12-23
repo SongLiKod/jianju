@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -62,6 +63,59 @@ void main() {
         expect(dest.existsSync(), isFalse);
         expect(File('${dest.path}.part').existsSync(), isFalse);
       } finally {
+        await dir.delete(recursive: true);
+      }
+    });
+
+    test('HLS AES-128 加密分片按媒体序号默认 IV 解密', () async {
+      const keyHex = '00112233445566778899aabbccddeeff';
+      final keyBytes = [
+        for (var i = 0; i < 16; i++)
+          int.parse(keyHex.substring(i * 2, i * 2 + 2), radix: 16)
+      ];
+      const cipherB64 =
+          'ZFtrB17f6+lttPmQ1ZFHiiZQZB+CDtJRc9Pelri1MZOR3ByygnMbH2+7CdhByL4RpZo/Wrw+qE1MzvE9Tid2OSQNgkKk44qSsruh9d+ROO/AHXVUGndNmgZxZyo/bHaNk18X4sTP/UkFp462UoEEt2+YewQOts7GToV+ab1SEibMKxP3SoES9sqC+9lC+R2VqAOAtYmShLrA/Hs4QW9gJmVvedXjrOCJpW20Q1nTJgIAkTutXJ3QfLPE2Kzk1kwP4nI2xnfNdBrRJvfErlEy4E4M1L8U8AgmLhUwXVyRV8h4fif25EYr1PNcyV3VdSCfuJkGh2FkXy3dPQ+q8nCwfbx5tIFNYu/MMEajKd/6XVGkSscXB9MZgG/CdGDxFvnKW+oU3z1IVb0BjoEN8Fjmc1THUxhGfXWM37BGpmr16/RY7gJ6og5/tPt5s6mdFA7qji5xgn6YR876ifCVPhb6xUqFx9VcVrs1W03cRlZPldgiEcWDIaT5cDktRSRUTzTXTZAfTiTqwr3KJ5vTHX6H+3nLYhjx7lWe13Xj6lEZ52/K7Uo/NARdfx/6wpwJBVOeAz81nE6ehfFF3mI/msauoTCjlkPY8SVzWFLq1yU4ZRtZga3OlX9iF9PKtXS0SbAm2gXsVDz8wcqPw6fWqteVdTQqK3kBVScTdXUv+Z0D5SZTrMHHcV6NZS4X+fvr0vGDco4elekNU/lL4cQHdUSMX/G0pf7xJF+pIGMD5drJ4S6wvF2Ii/0FdSuoAOVEXFBLyPLjC0cuJHSHT4Rf/8MEvFmTf6N3jPI6+t8Iqg1UMDSDKFpzUNVuvl00wxp975Vj1UZgK04PCrOdslpRJl8UOxzHiLUrENemhNXZ9ssMERd3TcOIQz3rib1WQafz7h64c1+ytFGopNHU9/xSYNpNfJa2XMY0CzRkbzSJUeytbXSNz1fsRYU9CiW7aEqkeLhuvkPAmU6jC7Q8XYzzyqoE5FeYXCBq5kRiNrkcfnB5A/dNDUnrSAdQ6vBeYqaaWz24GvTcLlH9qz6Xubh/vAnvv7xCpUi+YcLaibqoxhYuHWxhaxNxNWBesib4yhmL4LosyytFBWw90RSKbasqm/rJHolKoSgdx1bRoT8IavPBpH/tYCKWofWWgiq6OsjMe77IUFvvg+wFglBPlODrD28T7Bw9pKU8J2wIJg++iMS8rvbCY2YHPz8Y5uX49iUaSsoLczTVQGvfMlQ335yOEuoJKnI84Op2k8fJ7RaU1aC/3xKILFg4AqXMhyPzsy+Ja1+2vglWhWAnhDBbqb480ZTh4QoLmUmuPA3yHnVrXqMlimyO0kMrVUUHUJPEE+E2WwWjXV5i6tCa3p8rzz0BYpEnZnhwIdHafIHvkV9hIKEsX2M=';
+      final cipher = base64Decode(cipherB64);
+      final plain = List<int>.generate(1024, (i) => (i * 3) % 256);
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((req) async {
+        final path = req.uri.path;
+        if (path == '/enc.m3u8') {
+          req.response.headers
+              .set(HttpHeaders.contentTypeHeader, 'application/vnd.apple.mpegurl');
+          req.response.write('#EXTM3U\n'
+              '#EXT-X-VERSION:3\n'
+              '#EXT-X-TARGETDURATION:10\n'
+              '#EXT-X-MEDIA-SEQUENCE:7\n'
+              '#EXT-X-KEY:METHOD=AES-128,URI="key.bin"\n'
+              '#EXTINF:10.0,\n'
+              'seg.ts\n'
+              '#EXT-X-ENDLIST\n');
+        } else if (path == '/key.bin') {
+          req.response.headers.contentType = ContentType('application', 'octet-stream');
+          req.response.add(keyBytes);
+        } else if (path == '/seg.ts') {
+          req.response.add(cipher);
+        } else {
+          req.response.statusCode = HttpStatus.notFound;
+        }
+        await req.response.close();
+      });
+      final dir = await Directory.systemTemp.createTemp('jianju_md_aes_');
+      try {
+        final dest = File('${dir.path}/episode.ts');
+        final written = await MediaDownloader.download(
+          url: 'http://127.0.0.1:${server.port}/enc.m3u8',
+          dest: dest,
+          isCancelled: () => false,
+          onProgress: (_, _) {},
+        );
+        expect(written, plain.length);
+        final bytes = await dest.readAsBytes();
+        expect(bytes.length, plain.length);
+        expect(bytes, orderedEquals(plain));
+      } finally {
+        await server.close(force: true);
         await dir.delete(recursive: true);
       }
     });

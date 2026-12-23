@@ -48,8 +48,6 @@ Map<String, dynamic> _taskJson({
     };
 
 void main() {
-  TestWidgetsFlutterBinding.ensureInitialized();
-
   late Directory tmp;
 
   setUp(() async {
@@ -165,6 +163,54 @@ void main() {
       expect(DownloadService.instance.tasks, isEmpty);
       expect(File(goodPath).existsSync(), isFalse);
       expect(DownloadService.instance.totalBytes, 0);
+    });
+
+    test('优先复用本地缓存文件下载，不请求解析 API', () async {
+      final src = File('${tmp.path}/preview.ts');
+      await src.writeAsBytes(List<int>.filled(2048, 9));
+      final drama = _drama('b-local');
+      final ep = const Episode(itemId: 'vid-local', index: 1, title: '第1集');
+      final task = await DownloadService.instance.enqueue(
+        drama,
+        ep,
+        localPath: src.path,
+      );
+      for (var i = 0; i < 300 && !task.isCompleted && task.status != DownloadStatus.failed; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(task.status, DownloadStatus.completed, reason: task.error);
+      expect(task.path, isNot(src.path));
+      expect(task.receivedBytes, 2048);
+      expect(await File(task.path).readAsBytes(),
+          orderedEquals(List<int>.filled(2048, 9)));
+      expect(src.existsSync(), isTrue);
+    });
+
+    test('复用播放器已解析的播放地址下载，不依赖解析 API', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((req) async {
+        req.response.headers.contentType = ContentType('video', 'mp4');
+        req.response.contentLength = 4096;
+        req.response.add(List<int>.filled(4096, 3));
+        await req.response.close();
+      });
+      try {
+        final drama = _drama('b-url');
+        final ep = const Episode(itemId: 'vid-url', index: 1, title: '第1集');
+        final task = await DownloadService.instance.enqueue(
+          drama,
+          ep,
+          sourceUrl: 'http://127.0.0.1:${server.port}/play.mp4',
+        );
+        for (var i = 0; i < 300 && !task.isCompleted && task.status != DownloadStatus.failed; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        expect(task.status, DownloadStatus.completed, reason: task.error);
+        expect(task.receivedBytes, 4096);
+        expect(await File(task.path).length(), 4096);
+      } finally {
+        await server.close(force: true);
+      }
     });
 
     test('任务 JSON 往返保留字段与进度', () {

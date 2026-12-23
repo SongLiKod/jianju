@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 
 import '../constants/app_constants.dart';
+import 'aes128.dart';
 import 'line_quality.dart';
 import 'play_headers.dart';
 import 'settings_service.dart';
@@ -25,7 +26,8 @@ class DownloadCancelledException implements Exception {
 /// - HLS：master 选最高档变体 → 按 `#EXT-X-DISCONTINUITY` 分块，
 ///   剔除异目录贴片与同目录码率偏离 ≥1.8 倍的广告块 → 逐片下载拼成
 ///   单个文件（与预缓存同一规则，下载的也是正片、无广告）；
-/// - 加密分片（`METHOD != NONE`）暂不支持，会给出明确中文错误；
+/// - 支持 HLS `METHOD=AES-128` 加密分片（按清单 KEY/IV 或媒体序号 IV
+///   解密后去 PKCS7 填充）；其它加密方式给出明确中文错误；
 /// - 全流程响应 [isCancelled]，取消或失败会删除半截文件。
 ///
 /// 进度回调参数为 `(已下载字节数, 预估总字节数)`；HLS 总大小在拿到首片后
@@ -178,10 +180,6 @@ class MediaDownloader {
       if (!body.contains('#EXT-X-ENDLIST')) {
         throw Exception('非点播流（缺 ENDLIST），暂不支持下载');
       }
-      if (RegExp(r'#EXT-X-KEY:METHOD=(?!NONE)', caseSensitive: false)
-          .hasMatch(body)) {
-        throw Exception('该集为加密视频流，暂不支持离线下载');
-      }
 
       final base = Uri.parse(listUrl);
       final initUrl = _mapUri(body, base);
@@ -198,7 +196,7 @@ class MediaDownloader {
             current = <_HlsSeg>[];
           }
         }
-        current.add(_HlsSeg(e.url, e.dur));
+        current.add(_HlsSeg(e.url, e.dur, e.key, e.sequence));
       }
       if (current.isNotEmpty) chunks.add(current);
       if (chunks.isEmpty) throw Exception('播放清单无分片');
@@ -250,8 +248,15 @@ class MediaDownloader {
       for (var i = 0; i < kept.length; i++) {
         _checkCancelled(isCancelled);
         final seg = kept[i];
-        final bytes = await _fetchBytes(seg.url, client, hdrs, isCancelled);
-        _checkCancelled(isCancelled);
+        final raw = await _fetchBytes(seg.url, client, hdrs, isCancelled);
+        final bytes = await _decryptSegment(
+          bytes: raw,
+          key: seg.key,
+          sequence: seg.sequence,
+          client: client,
+          hdrs: hdrs,
+          isCancelled: isCancelled,
+        );
         sink.add(bytes);
         written += bytes.length;
         mediaWritten += bytes.length;
@@ -331,11 +336,74 @@ class MediaDownloader {
     return null;
   }
 
+  static Map<String, String> _parseAttrList(String line) {
+    final idx = line.indexOf(':');
+    final raw = idx >= 0 ? line.substring(idx + 1) : '';
+    final out = <String, String>{};
+    final re = RegExp(r'([A-Za-z0-9-]+)\s*=\s*("[^"]*"|[^,]*)');
+    for (final m in re.allMatches(raw)) {
+      final key = m.group(1)!.toUpperCase();
+      var value = (m.group(2) ?? '').trim();
+      if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+        value = value.substring(1, value.length - 1);
+      }
+      out[key] = value;
+    }
+    return out;
+  }
+
+  static Uint8List _parseIv(String raw) {
+    var hex = raw.trim();
+    if (hex.toLowerCase().startsWith('0x')) hex = hex.substring(2);
+    if (hex.isEmpty || hex.length > 32) {
+      throw Exception('加密清单 IV 无效：$raw');
+    }
+    if (hex.length < 32) hex = hex.padLeft(32, '0');
+    final out = Uint8List(16);
+    for (var i = 0; i < 16; i++) {
+      final v = int.tryParse(hex.substring(i * 2, i * 2 + 2), radix: 16);
+      if (v == null) throw Exception('加密清单 IV 无效：$raw');
+      out[i] = v;
+    }
+    return out;
+  }
+
+  static _HlsKey? _parseKey(String line, Uri base) {
+    final attrs = _parseAttrList(line);
+    final method = (attrs['METHOD'] ?? '').toUpperCase();
+    if (method.isEmpty || method == 'NONE') return null;
+    final uriRaw = attrs['URI'];
+    String? uri;
+    if (uriRaw != null && uriRaw.isNotEmpty) {
+      try {
+        uri = base.resolve(uriRaw).toString();
+      } catch (_) {
+        uri = uriRaw;
+      }
+    }
+    final ivRaw = attrs['IV'];
+    final iv =
+        (ivRaw != null && ivRaw.isNotEmpty) ? _parseIv(ivRaw) : null;
+    return _HlsKey(method: method, uri: uri, iv: iv);
+  }
+
   static List<_HlsEntry> _parseSegments(String body, Uri base) {
+    final lines = body.split('\n');
+    var mediaSeq = 0;
+    for (final raw in lines) {
+      final l = raw.trim();
+      if (l.toUpperCase().startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
+        final v = int.tryParse(l.substring(l.indexOf(':') + 1).trim());
+        if (v != null && v >= 0) mediaSeq = v;
+        break;
+      }
+    }
     final out = <_HlsEntry>[];
     double? dur;
     var startsBlock = false;
-    for (final raw in body.split('\n')) {
+    _HlsKey? currentKey;
+    var seq = mediaSeq;
+    for (final raw in lines) {
       final l = raw.trim();
       if (l.isEmpty) continue;
       if (l.startsWith('#')) {
@@ -343,8 +411,11 @@ class MediaDownloader {
         if (up.startsWith('#EXTINF')) {
           final m = RegExp(r'#EXTINF:\s*([\d.]+)').firstMatch(l);
           dur = m == null ? null : double.tryParse(m.group(1)!);
-        } else if (up.startsWith('#EXT-X-DISCONTINUITY')) {
+        } else if (up == '#EXT-X-DISCONTINUITY' ||
+            up.startsWith('#EXT-X-DISCONTINUITY ')) {
           startsBlock = true;
+        } else if (up.startsWith('#EXT-X-KEY:')) {
+          currentKey = _parseKey(l, base);
         }
         continue;
       }
@@ -354,11 +425,99 @@ class MediaDownloader {
       } catch (_) {
         continue;
       }
-      out.add(_HlsEntry(abs, dur ?? 0, startsBlock));
+      out.add(_HlsEntry(abs, dur ?? 0, startsBlock, currentKey, seq));
+      seq++;
       dur = null;
       startsBlock = false;
     }
     return out;
+  }
+
+  static final Map<String, Uint8List> _keyCache = {};
+
+  static Future<Uint8List> _fetchKey(
+    String keyUrl,
+    HttpClient client,
+    Map<String, String> hdrs,
+    bool Function() isCancelled,
+  ) async {
+    final cached = _keyCache[keyUrl];
+    if (cached != null) return cached;
+    _checkCancelled(isCancelled);
+    final req = await client.getUrl(Uri.parse(keyUrl));
+    for (final e in hdrs.entries) {
+      req.headers.set(e.key, e.value);
+    }
+    final resp = await req.close().timeout(const Duration(seconds: 15));
+    if (resp.statusCode != HttpStatus.ok) {
+      await resp.drain<void>();
+      throw Exception('加密密钥获取失败（HTTP ${resp.statusCode}）');
+    }
+    final bytes = <int>[];
+    await for (final chunk in resp) {
+      _checkCancelled(isCancelled);
+      bytes.addAll(chunk);
+      if (bytes.length > 64) break;
+    }
+    Uint8List key;
+    if (bytes.length == 16) {
+      key = Uint8List.fromList(bytes);
+    } else if (bytes.length == 32) {
+      // 少数站点直接返回 32 位十六进制文本密钥
+      try {
+        final text = utf8.decode(bytes);
+        key = Uint8List(16);
+        for (var i = 0; i < 16; i++) {
+          key[i] = int.parse(text.substring(i * 2, i * 2 + 2), radix: 16);
+        }
+      } catch (_) {
+        throw Exception('加密密钥格式异常（32B 非十六进制）');
+      }
+    } else {
+      throw Exception('加密密钥长度异常（${bytes.length}B）');
+    }
+    if (_keyCache.length > 64) _keyCache.clear();
+    _keyCache[keyUrl] = key;
+    return key;
+  }
+
+  static Uint8List _sequenceIv(int sequence) {
+    final iv = Uint8List(16);
+    var v = sequence;
+    for (var i = 15; i >= 0 && v > 0; i--) {
+      iv[i] = v & 0xff;
+      v >>= 8;
+    }
+    return iv;
+  }
+
+  static Future<List<int>> _decryptSegment({
+    required List<int> bytes,
+    required _HlsKey? key,
+    required int sequence,
+    required HttpClient client,
+    required Map<String, String> hdrs,
+    required bool Function() isCancelled,
+  }) async {
+    if (key == null) return bytes;
+    if (!key.isAes128) {
+      throw Exception('该集为加密视频流（${key.method}），暂不支持离线下载');
+    }
+    final keyUri = key.uri;
+    if (keyUri == null || keyUri.isEmpty) {
+      throw Exception('加密清单缺少密钥地址，无法离线下载');
+    }
+    final aesKey = await _fetchKey(keyUri, client, hdrs, isCancelled);
+    final iv = key.iv ?? _sequenceIv(sequence);
+    _checkCancelled(isCancelled);
+    Uint8List plain;
+    try {
+      plain = Aes128.stripPkcs7(Aes128.decryptCbc(aesKey, iv, bytes));
+    } catch (e) {
+      throw Exception('视频分片解密失败：$e');
+    }
+    _checkCancelled(isCancelled);
+    return plain;
   }
 
   static String _dirOf(String abs) {
@@ -585,17 +744,33 @@ class MediaDownloader {
   }
 }
 
+class _HlsKey {
+  /// NONE 不建对象；其余为大写 METHOD（AES-128 / SAMPLE-AES 等）
+  final String method;
+  final String? uri;
+  final Uint8List? iv;
+
+  const _HlsKey({required this.method, this.uri, this.iv});
+
+  bool get isAes128 => method == 'AES-128';
+}
+
 class _HlsEntry {
   final String url;
   final double dur;
   final bool startsBlock;
+  final _HlsKey? key;
+  final int sequence;
 
-  const _HlsEntry(this.url, this.dur, this.startsBlock);
+  const _HlsEntry(
+      this.url, this.dur, this.startsBlock, this.key, this.sequence);
 }
 
 class _HlsSeg {
   final String url;
   final double dur;
+  final _HlsKey? key;
+  final int sequence;
 
-  const _HlsSeg(this.url, this.dur);
+  const _HlsSeg(this.url, this.dur, this.key, this.sequence);
 }

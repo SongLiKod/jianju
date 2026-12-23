@@ -11,6 +11,7 @@ import '../models/drama.dart';
 import '../models/episode.dart';
 import 'api_service.dart';
 import 'media_downloader.dart';
+import 'prebuffer_service.dart';
 import 'storage_service.dart';
 import 'youtube_source.dart';
 
@@ -127,7 +128,15 @@ class DownloadService extends ChangeNotifier {
   // ==================== 入队 / 取消 / 重试 / 删除 ====================
 
   /// 下载单集：已存在则复用（失败自动重试，已完成直接返回原任务）
-  Future<DownloadTask> enqueue(Drama drama, Episode episode) async {
+  ///
+  /// [sourceUrl] / [localPath] 为播放页已解析的播放地址或本地缓存文件：
+  /// 下载时优先复用，不必再次请求解析 API（地址失效会自动回退重新解析）。
+  Future<DownloadTask> enqueue(
+    Drama drama,
+    Episode episode, {
+    String? sourceUrl,
+    String? localPath,
+  }) async {
     if (!episode.playable) {
       throw UnsupportedError('该集未解锁，暂不支持下载');
     }
@@ -144,6 +153,9 @@ class DownloadService extends ChangeNotifier {
       }
       if (existing.isActive) return existing;
       _resetForRetry(existing);
+      existing.sourceUrl = _validHttpUrl(sourceUrl) ?? existing.sourceUrl;
+      existing.localSourcePath = _validLocalPath(localPath) ??
+          _validLocalPath(existing.localSourcePath);
       _enqueueId(id);
       await _persist();
       notifyListeners();
@@ -161,6 +173,8 @@ class DownloadService extends ChangeNotifier {
       episodeTitle: episode.title,
       episodeCount:
           drama.episodeCount > 0 ? drama.episodeCount : episode.index,
+      sourceUrl: _validHttpUrl(sourceUrl),
+      localSourcePath: _validLocalPath(localPath),
       createdAt: now,
       updatedAt: now,
     );
@@ -346,46 +360,113 @@ class DownloadService extends ChangeNotifier {
     await _persist();
     File? destFile;
     try {
-      final url = await ApiService.fetchPlayUrl(
-        seriesId: task.bookId,
-        vid: task.episodeItemId,
-        title: task.dramaTitle,
-        episodeIndex: task.episodeIndex,
-      );
-      if (active.cancelled) throw const DownloadCancelledException();
-      final isHls =
-          Uri.tryParse(url)?.path.toLowerCase().endsWith('.m3u8') ?? false;
-      final dir = await _dir();
-      final dest = File(
-          '${dir.path}/${_fileStem(task.bookId, task.episodeIndex)}'
-          '.${isHls ? 'ts' : 'mp4'}');
-      destFile = dest;
-      debugPrint('[DL] 开始下载 ${task.dramaTitle} 第${task.episodeIndex}集 '
-          '${isHls ? 'HLS' : '直链'}');
       var lastUi = 0;
       var lastSave = 0;
-      final written = await MediaDownloader.download(
-        url: url,
-        dest: dest,
-        isCancelled: () => active.cancelled,
-        onProgress: (received, total) {
-          if (active.cancelled) return;
-          task.receivedBytes = received;
-          if (total > 0) task.totalBytes = total;
-          final now = DateTime.now().millisecondsSinceEpoch;
-          task.updatedAt = now;
-          if (now - lastUi >= 120) {
-            lastUi = now;
-            notifyListeners();
+      void report(int received, int total) {
+        if (active.cancelled) return;
+        task.receivedBytes = received;
+        if (total > 0) task.totalBytes = total;
+        final now = DateTime.now().millisecondsSinceEpoch;
+        task.updatedAt = now;
+        if (now - lastUi >= 120) {
+          lastUi = now;
+          notifyListeners();
+        }
+        if (now - lastSave >= 1000) {
+          lastSave = now;
+          unawaited(_persist());
+        }
+      }
+
+      int written = 0;
+      String? completedPath;
+
+      // 1) 优先复用播放器已有的本地文件（离线下载 / 跨集预缓存），零网络
+      var localPath = _validLocalPath(task.localSourcePath);
+      if (localPath == null) {
+        localPath =
+            await PrebufferService.localPathFor(task.bookId, task.episodeIndex);
+        if (localPath != null) task.localSourcePath = localPath;
+      }
+      if (localPath != null) {
+        final dest = await _destFileFor(task, _extOfPath(localPath));
+        destFile = dest;
+        try {
+          debugPrint('[DL] 复用本地缓存下载 第${task.episodeIndex}集: $localPath');
+          written = await _copyLocalFile(
+            sourcePath: localPath,
+            dest: dest,
+            isCancelled: () => active.cancelled,
+            onProgress: report,
+          );
+          completedPath = dest.path;
+          task.localSourcePath = null;
+        } catch (e) {
+          if (active.cancelled) throw const DownloadCancelledException();
+          debugPrint('[DL] 本地缓存复用失败，转网络下载: $e');
+          await _deleteFileAndPart(dest.path);
+          destFile = null;
+          task.localSourcePath = null;
+        }
+      }
+
+      // 2) 网络下载：复用播放器已解析的播放地址，失败才回退解析 API
+      Future<int> downloadFrom(String url, {required bool reused}) async {
+        if (active.cancelled) throw const DownloadCancelledException();
+        final hls = _isHlsUrl(url);
+        final dest = await _destFileFor(task, hls ? 'ts' : 'mp4');
+        destFile = dest;
+        debugPrint('[DL] 开始下载 ${task.dramaTitle} 第${task.episodeIndex}集 '
+            '${hls ? 'HLS' : '直链'}${reused ? '（复用播放地址）' : ''}');
+        return MediaDownloader.download(
+          url: url,
+          dest: dest,
+          isCancelled: () => active.cancelled,
+          onProgress: report,
+        );
+      }
+
+      if (completedPath == null) {
+        final storedUrl = _validHttpUrl(task.sourceUrl);
+        final String firstUrl;
+        if (storedUrl != null) {
+          firstUrl = storedUrl;
+        } else {
+          firstUrl = await ApiService.fetchPlayUrl(
+            seriesId: task.bookId,
+            vid: task.episodeItemId,
+            title: task.dramaTitle,
+            episodeIndex: task.episodeIndex,
+          );
+        }
+        if (active.cancelled) throw const DownloadCancelledException();
+        try {
+          written = await downloadFrom(firstUrl, reused: storedUrl != null);
+        } catch (e) {
+          if (active.cancelled) throw const DownloadCancelledException();
+          if (storedUrl == null) rethrow;
+          debugPrint('[DL] 复用播放地址下载失败，回退重新解析: $e');
+          task.sourceUrl = null;
+          final oldDest = destFile;
+          if (oldDest != null) {
+            await _deleteFileAndPart(oldDest.path);
+            destFile = null;
           }
-          if (now - lastSave >= 1000) {
-            lastSave = now;
-            unawaited(_persist());
-          }
-        },
-      );
+          final freshUrl = await ApiService.fetchPlayUrl(
+            seriesId: task.bookId,
+            vid: task.episodeItemId,
+            title: task.dramaTitle,
+            episodeIndex: task.episodeIndex,
+          );
+          if (active.cancelled) throw const DownloadCancelledException();
+          written = await downloadFrom(freshUrl, reused: false);
+        }
+        completedPath = destFile?.path;
+      }
+
       if (active.cancelled) throw const DownloadCancelledException();
-      task.path = dest.path;
+      if (completedPath == null) throw Exception('未生成下载文件');
+      task.path = completedPath;
       task.receivedBytes = written;
       task.totalBytes = written;
       task.status = DownloadStatus.completed;
@@ -394,16 +475,18 @@ class DownloadService extends ChangeNotifier {
       debugPrint('[DL] 下载完成 ${task.dramaTitle} 第${task.episodeIndex}集 '
           '${_fmtBytes(written)}');
     } on DownloadCancelledException {
-      if (destFile != null) await _deleteFileAndPart(destFile.path);
+      final pendingDest = destFile;
+      if (pendingDest != null) await _deleteFileAndPart(pendingDest.path);
       _tasks.remove(task);
       debugPrint('[DL] 已取消 ${task.dramaTitle} 第${task.episodeIndex}集');
     } catch (e) {
+      final pendingDest = destFile;
       if (active.cancelled || _task(id) == null) {
-        if (destFile != null) await _deleteFileAndPart(destFile.path);
+        if (pendingDest != null) await _deleteFileAndPart(pendingDest.path);
         _tasks.remove(task);
         debugPrint('[DL] 已取消 ${task.dramaTitle} 第${task.episodeIndex}集');
       } else {
-        if (destFile != null) await _deleteFileAndPart(destFile.path);
+        if (pendingDest != null) await _deleteFileAndPart(pendingDest.path);
         task.status = DownloadStatus.failed;
         task.error = _friendlyError(e);
         task.receivedBytes = 0;
@@ -421,6 +504,87 @@ class DownloadService extends ChangeNotifier {
   }
 
   // ==================== 文件与持久化 ====================
+
+  static String? _validHttpUrl(String? url) {
+    if (url == null) return null;
+    final u = url.trim();
+    if (u.startsWith('http://') || u.startsWith('https://')) return u;
+    return null;
+  }
+
+  static String? _validLocalPath(String? path) {
+    if (path == null || path.isEmpty) return null;
+    final f = File(path);
+    return f.existsSync() ? path : null;
+  }
+
+  static bool _isHlsUrl(String url) =>
+      Uri.tryParse(url)?.path.toLowerCase().endsWith('.m3u8') ?? false;
+
+  static String _extOfPath(String path) {
+    final lower = path.toLowerCase();
+    if (lower.endsWith('.ts')) return 'ts';
+    if (lower.endsWith('.mp4')) return 'mp4';
+    return 'mp4';
+  }
+
+  Future<File> _destFileFor(DownloadTask task, String ext) async {
+    final dir = await _dir();
+    return File(
+        '${dir.path}/${_fileStem(task.bookId, task.episodeIndex)}.$ext');
+  }
+
+  /// 复用本地缓存文件（预缓存 .ts / 离线文件）：流式复制到 downloads 并上报进度
+  Future<int> _copyLocalFile({
+    required String sourcePath,
+    required File dest,
+    required bool Function() isCancelled,
+    required void Function(int received, int total) onProgress,
+  }) async {
+    final source = File(sourcePath);
+    final total = await source.length();
+    if (total <= 0) throw Exception('本地缓存文件为空');
+    final part = File('${dest.path}.part');
+    if (await part.exists()) {
+      try {
+        await part.delete();
+      } catch (_) {}
+    }
+    IOSink? sink;
+    try {
+      sink = part.openWrite();
+      var written = 0;
+      onProgress(0, total);
+      await for (final chunk in source.openRead()) {
+        if (isCancelled()) throw const DownloadCancelledException();
+        sink.add(chunk);
+        written += chunk.length;
+        onProgress(written, total);
+      }
+      await sink.flush();
+      await sink.close();
+      sink = null;
+      if (written < MediaDownloader.minValidBytes) {
+        throw Exception('本地缓存文件过小（${written}B）');
+      }
+      if (await dest.exists()) {
+        try {
+          await dest.delete();
+        } catch (_) {}
+      }
+      await part.rename(dest.path);
+      return written;
+    } finally {
+      if (sink != null) {
+        try {
+          await sink.close();
+        } catch (_) {}
+      }
+      try {
+        if (await part.exists()) await part.delete();
+      } catch (_) {}
+    }
+  }
 
   static String _fileStem(String bookId, int episodeIndex) {
     final encoded =

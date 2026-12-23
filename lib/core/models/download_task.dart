@@ -43,6 +43,12 @@ class DownloadTask {
   /// 失败原因（中文，直接展示）
   String error;
 
+  /// 播放器已解析好的播放直链（运行时复用，不持久化；失效时自动回退重新解析）
+  String? sourceUrl;
+
+  /// 可直接复用的本地文件（播放器本地缓存 / 跨集预缓存，运行时字段，不持久化）
+  String? localSourcePath;
+
   final int createdAt;
   int updatedAt;
 
@@ -60,6 +66,8 @@ class DownloadTask {
     this.totalBytes = 0,
     this.status = DownloadStatus.queued,
     this.error = '',
+    this.sourceUrl,
+    this.localSourcePath,
     required this.createdAt,
     required this.updatedAt,
   });
