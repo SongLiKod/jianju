@@ -5,6 +5,7 @@ import '../../core/models/drama.dart';
 import '../../core/models/episode.dart';
 import '../../core/services/cache_service.dart';
 import '../../core/services/download_service.dart';
+import '../../core/services/export_service.dart';
 import '../../core/theme/responsive.dart';
 import '../../widgets/cover_image.dart';
 import '../../widgets/state_views.dart';
@@ -16,8 +17,15 @@ import '../player/player_page.dart';
 /// - 支持取消、重试、单条删除、清空全部；
 /// - 点击已完成分集直接本地离线播放（不依赖网络与详情页）；
 /// - 同剧多个已下载分集自动合并为可连播的分集列表。
-class DownloadsPage extends StatelessWidget {
+class DownloadsPage extends StatefulWidget {
   const DownloadsPage({super.key});
+
+  @override
+  State<DownloadsPage> createState() => _DownloadsPageState();
+}
+
+class _DownloadsPageState extends State<DownloadsPage> {
+  bool _exporting = false;
 
   @override
   Widget build(BuildContext context) {
@@ -31,11 +39,30 @@ class DownloadsPage extends StatelessWidget {
           appBar: AppBar(
             title: const Text('离线下载'),
             actions: [
+              if (svc.completedCount > 0)
+                _exporting
+                    ? const Padding(
+                        padding: EdgeInsets.symmetric(horizontal: 14),
+                        child: Center(
+                          child: SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          ),
+                        ),
+                      )
+                    : IconButton(
+                        tooltip: '选择分集导出到公共目录',
+                        icon: const Icon(Icons.drive_folder_upload_outlined),
+                        onPressed: _exporting ? null : _openExportPicker,
+                      ),
               if (tasks.isNotEmpty)
                 IconButton(
                   tooltip: '清空全部下载',
                   icon: const Icon(Icons.delete_sweep_outlined),
-                  onPressed: () => _confirmClearAll(context),
+                  onPressed: _exporting
+                      ? null
+                      : () => _confirmClearAll(context),
                 ),
             ],
           ),
@@ -250,6 +277,178 @@ class DownloadsPage extends StatelessWidget {
         ),
       ),
     );
+  }
+
+  /// 打开分集选择面板：勾选要导出的已完成分集（支持全选/取消全选）
+  Future<void> _openExportPicker() async {
+    final svc = DownloadService.instance;
+    final tasks = svc.tasks
+        .where((t) =>
+            t.isCompleted &&
+            svc.completedPathFor(t.bookId, t.episodeIndex) != null)
+        .toList()
+      ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+    if (tasks.isEmpty || _exporting) return;
+    final seed = Theme.of(context).colorScheme.primary;
+    final outline = Theme.of(context).colorScheme.outline;
+    final selected = <String>{};
+    final picked = await showModalBottomSheet<Set<String>>(
+      context: context,
+      isScrollControlled: true,
+      constraints: sheetConstraints(context),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (sheetContext) {
+        return StatefulBuilder(
+          builder: (sheetContext, setSheet) {
+            final allSelected =
+                tasks.isNotEmpty && selected.length == tasks.length;
+            return SafeArea(
+              child: SizedBox(
+                height: MediaQuery.sizeOf(sheetContext).height * 0.72,
+                child: Column(
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 14, 8, 6),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  '选择要导出的分集',
+                                  style: TextStyle(
+                                    fontSize: 16,
+                                    fontWeight: FontWeight.w700,
+                                    color: seed,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  '已选 ${selected.length}/${tasks.length} 集'
+                                  ' · 导出到公共「下载/简剧」目录',
+                                  style: TextStyle(
+                                      fontSize: 12, color: outline),
+                                ),
+                              ],
+                            ),
+                          ),
+                          TextButton(
+                            onPressed: () {
+                              setSheet(() {
+                                if (allSelected) {
+                                  selected.clear();
+                                } else {
+                                  selected.addAll(tasks.map((t) => t.id));
+                                }
+                              });
+                            },
+                            child: Text(allSelected ? '取消全选' : '全选'),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const Divider(height: 1),
+                    Expanded(
+                      child: ListView.builder(
+                        itemCount: tasks.length,
+                        itemBuilder: (context, i) {
+                          final t = tasks[i];
+                          final checked = selected.contains(t.id);
+                          final epTitle = t.episodeTitle ==
+                                  '第${t.episodeIndex}集'
+                              ? ''
+                              : ' ${t.episodeTitle}';
+                          return CheckboxListTile(
+                            value: checked,
+                            dense: true,
+                            onChanged: (v) {
+                              setSheet(() {
+                                if (v == true) {
+                                  selected.add(t.id);
+                                } else {
+                                  selected.remove(t.id);
+                                }
+                              });
+                            },
+                            title: Text(
+                              t.dramaTitle.isEmpty ? '未知短剧' : t.dramaTitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                  fontSize: 14, fontWeight: FontWeight.w600),
+                            ),
+                            subtitle: Text(
+                              '第${t.episodeIndex}集$epTitle · '
+                              '${CacheService.formatSize(t.receivedBytes)} · '
+                              '${ExportService.fileNameFor(t)}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(fontSize: 11.5, color: outline),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                    const Divider(height: 1),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
+                      child: SizedBox(
+                        width: double.infinity,
+                        child: FilledButton.icon(
+                          onPressed: selected.isEmpty
+                              ? null
+                              : () => Navigator.pop(
+                                  sheetContext, Set<String>.from(selected)),
+                          icon: const Icon(Icons.drive_folder_upload_outlined,
+                              size: 19),
+                          label: Text('导出已选（${selected.length} 集）'),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+    if (picked == null || picked.isEmpty || !mounted) return;
+    final chosen = tasks.where((t) => picked.contains(t.id)).toList();
+    if (chosen.isNotEmpty) await _doExport(chosen);
+  }
+
+  Future<void> _doExport(List<DownloadTask> tasks) async {
+    if (tasks.isEmpty || _exporting) return;
+    setState(() => _exporting = true);
+    try {
+      final result = await ExportService.exportTasks(tasks);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            '已导出 ${result.count} 集到：${result.directory}',
+          ),
+          behavior: SnackBarBehavior.floating,
+          duration: const Duration(seconds: 4),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            '导出失败：${e.toString().replaceFirst('Exception: ', '')}',
+          ),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _exporting = false);
+    }
   }
 
   Future<void> _confirmClearAll(BuildContext context) async {
