@@ -1094,14 +1094,10 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     try {
       // 1) 获取播放直链：离线下载/本地缓存 > 预载直链 > 官方直链/线路竞速
       var effectiveLocal = localPath;
-      if (effectiveLocal == null) {
-        effectiveLocal = DownloadService.instance
-            .completedPathFor(widget.drama.bookId, episode.index);
-      }
-      if (effectiveLocal == null) {
-        effectiveLocal = await PrebufferService.localPathFor(
-            widget.drama.bookId, episode.index);
-      }
+      effectiveLocal ??= DownloadService.instance
+          .completedPathFor(widget.drama.bookId, episode.index);
+      effectiveLocal ??= await PrebufferService.localPathFor(
+          widget.drama.bookId, episode.index);
       if (!mounted || seq != _openSeq) return;
       final String playUrl;
       if (effectiveLocal != null &&
@@ -1833,10 +1829,10 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
             icon = Icons.refresh_rounded;
             label = '重试';
           } else if (task.status == DownloadStatus.queued) {
-            icon = Icons.hourglass_top_rounded;
+            icon = Icons.schedule_rounded;
             label = '排队';
           } else {
-            icon = Icons.downloading_rounded;
+            icon = Icons.sync_rounded;
             label = task.progress > 0
                 ? '${(task.progress * 100).round()}%'
                 : '下载中';
@@ -2005,7 +2001,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        if (badge != null) badge,
+        ?badge,
         IconButton(
           tooltip: actionTip,
           visualDensity: VisualDensity.compact,

@@ -1,10 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
+import '../../core/models/download_task.dart';
 import '../../core/models/drama.dart';
 import '../../core/models/episode.dart';
 import '../../core/models/history_entry.dart';
-import '../../core/models/download_task.dart';
 import '../../core/services/api_service.dart';
 import '../../core/services/download_service.dart';
 import '../../core/services/favorite_service.dart';
@@ -302,7 +302,7 @@ class _DetailPageState extends State<DetailPage> {
                 context.watch<ThemeProvider>().colorIndex]
             .color;
         final icon = active > 0
-            ? Icons.downloading_rounded
+            ? Icons.sync_rounded
             : (done > 0
                 ? Icons.download_done_rounded
                 : Icons.download_outlined);
@@ -485,7 +485,7 @@ class _DetailPageState extends State<DetailPage> {
                                   ? Icons.download_done_rounded
                                   : task.status == DownloadStatus.failed
                                       ? Icons.error_outline_rounded
-                                      : Icons.downloading_rounded,
+                                      : Icons.sync_rounded,
                               size: 11,
                               color: task.status == DownloadStatus.completed
                                   ? Colors.green

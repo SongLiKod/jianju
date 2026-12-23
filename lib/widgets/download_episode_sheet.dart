@@ -132,7 +132,7 @@ class _EpisodeDownloadSheet extends StatelessWidget {
                         onPressed: episodes.isEmpty
                             ? null
                             : () => _downloadAll(context),
-                        icon: const Icon(Icons.download_for_offline_outlined,
+                        icon: const Icon(Icons.file_download_outlined,
                             size: 19),
                         label: Text(
                           '下载本剧全部可播集（$playable 集）',

@@ -85,7 +85,7 @@ class MinePage extends StatelessWidget {
                         '${svc.activeCount > 0 ? ' · 下载中 ${svc.activeCount} 集' : ''}'
                         ' · ${CacheService.formatSize(svc.totalBytes)}';
                 return _Tile(
-                  icon: Icons.download_for_offline_outlined,
+                  icon: Icons.file_download_outlined,
                   title: '离线下载',
                   subtitle: subtitle,
                   onTap: () => Navigator.of(context).push(

@@ -572,7 +572,7 @@ class _SettingsPageState extends State<SettingsPage> {
                   return ListTile(
                     contentPadding:
                         const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
-                    leading: Icon(Icons.download_for_offline_outlined,
+                    leading: Icon(Icons.file_download_outlined,
                         color: outline, size: 22),
                     title: const Text('离线下载管理',
                         style: TextStyle(fontSize: 15)),

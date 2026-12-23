@@ -344,7 +344,7 @@ class DownloadService extends ChangeNotifier {
     task.updatedAt = DateTime.now().millisecondsSinceEpoch;
     notifyListeners();
     await _persist();
-    File? dest;
+    File? destFile;
     try {
       final url = await ApiService.fetchPlayUrl(
         seriesId: task.bookId,
@@ -356,9 +356,10 @@ class DownloadService extends ChangeNotifier {
       final isHls =
           Uri.tryParse(url)?.path.toLowerCase().endsWith('.m3u8') ?? false;
       final dir = await _dir();
-      dest = File(
+      final dest = File(
           '${dir.path}/${_fileStem(task.bookId, task.episodeIndex)}'
           '.${isHls ? 'ts' : 'mp4'}');
+      destFile = dest;
       debugPrint('[DL] 开始下载 ${task.dramaTitle} 第${task.episodeIndex}集 '
           '${isHls ? 'HLS' : '直链'}');
       var lastUi = 0;
@@ -393,16 +394,16 @@ class DownloadService extends ChangeNotifier {
       debugPrint('[DL] 下载完成 ${task.dramaTitle} 第${task.episodeIndex}集 '
           '${_fmtBytes(written)}');
     } on DownloadCancelledException {
-      if (dest != null) await _deleteFileAndPart(dest.path);
+      if (destFile != null) await _deleteFileAndPart(destFile.path);
       _tasks.remove(task);
       debugPrint('[DL] 已取消 ${task.dramaTitle} 第${task.episodeIndex}集');
     } catch (e) {
       if (active.cancelled || _task(id) == null) {
-        if (dest != null) await _deleteFileAndPart(dest.path);
+        if (destFile != null) await _deleteFileAndPart(destFile.path);
         _tasks.remove(task);
         debugPrint('[DL] 已取消 ${task.dramaTitle} 第${task.episodeIndex}集');
       } else {
-        if (dest != null) await _deleteFileAndPart(dest.path);
+        if (destFile != null) await _deleteFileAndPart(destFile.path);
         task.status = DownloadStatus.failed;
         task.error = _friendlyError(e);
         task.receivedBytes = 0;
@@ -522,7 +523,7 @@ class DownloadService extends ChangeNotifier {
   }
 
   @visibleForTesting
-  Future<void> resetForTest({Directory? dirOverride}) async {
+  Future<void> resetForTest({Directory? dirOverride}) {
     for (final a in _active.values) {
       a.cancelled = true;
     }
@@ -533,6 +534,7 @@ class DownloadService extends ChangeNotifier {
     _draining = false;
     _writeChain = Future<void>.value();
     debugRootOverride = dirOverride;
+    return Future<void>.value();
   }
 }
 

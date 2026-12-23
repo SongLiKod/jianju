@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 
@@ -190,7 +191,6 @@ class MediaDownloader {
       // 按 discontinuity 分块（与预缓存同一去广告规则）
       final chunks = <List<_HlsSeg>>[];
       var current = <_HlsSeg>[];
-      var pendingDisc = false;
       for (final e in entries) {
         if (e.startsBlock) {
           if (current.isNotEmpty) {
@@ -260,9 +260,8 @@ class MediaDownloader {
           estimatedTotal =
               initBytes + (mediaWritten / doneDur * totalDur).round();
         }
-        final total = estimatedTotal == null
-            ? 0
-            : (estimatedTotal! < written ? written : estimatedTotal!);
+        final est = estimatedTotal;
+        final total = est == null ? 0 : (est < written ? written : est);
         onProgress(written, total);
         if (i % 10 == 9) {
           debugPrint('[DL] HLS 分片 ${i + 1}/${kept.length} ${_fmt(written)}');
